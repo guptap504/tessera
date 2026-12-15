@@ -1,0 +1,1113 @@
+<script lang="ts">
+  import { onMount } from 'svelte'
+  import { apiRequest, formatBytes, setCSRFToken, uploadFileWithProgress } from './lib/api'
+  import {
+    buildURL,
+    parseLocation,
+    type NavSection,
+    type RouteState,
+    type SettingsTab,
+  } from './lib/router'
+  import FileTree from './lib/components/FileTree.svelte'
+  import PreviewModal from './lib/components/PreviewModal.svelte'
+  import SettingsModal from './lib/components/SettingsModal.svelte'
+  import UploadDrawer from './lib/components/UploadDrawer.svelte'
+  import type {
+    BootstrapState,
+    DriveAccount,
+    FileItem,
+    FolderItem,
+    MeshStatus,
+    PoolSummary,
+    RoutingPolicy,
+    UploadJob,
+  } from './lib/types'
+
+  let bootLoading = $state(true)
+  let hasOwner = $state(false)
+  let authenticated = $state(false)
+  let username = $state('')
+  let tailscale = $state<MeshStatus>({
+    detected: false,
+    ipv4: [],
+    ipv6: [],
+    tailscaleOnlyMode: false,
+    listenAddr: '127.0.0.1:8480',
+  })
+
+  // Auth form
+  let authUser = $state('admin')
+  let authPass = $state('')
+  let authBusy = $state(false)
+  let authErr = $state('')
+
+  // URL-synchronized route state
+  let navSection = $state<NavSection>('files')
+  let currentFolderId = $state('')
+  let selectedAccountId = $state('')
+  let searchQuery = $state('')
+  let previewFileId = $state('')
+  let activeSettingsTab = $state<SettingsTab | null>(null)
+
+  let pushedPreviewHistory = false
+  let pushedSettingsHistory = false
+
+  // Tree expansion state
+  let expandedIds = $state<Set<string>>(new Set())
+
+  // Workspace data
+  let accounts = $state<DriveAccount[]>([])
+  let pool = $state<PoolSummary>({
+    accountCount: 0,
+    totalBytes: 0,
+    usedBytes: 0,
+    availableBytes: 0,
+    managedFiles: 0,
+    managedBytes: 0,
+    hasUnlimited: false,
+  })
+  let routingPolicy = $state<RoutingPolicy>({ mode: 'most_available', roundRobinCursor: 0 })
+
+  let allActiveFiles = $state<FileItem[]>([])
+  let trashedFiles = $state<FileItem[]>([])
+  let allFolders = $state<FolderItem[]>([])
+
+  let uploadTargetAccountId = $state('')
+  let pendingUploadFolderId = $state<string | null>(null)
+  let fileInputEl = $state<HTMLInputElement | null>(null)
+  let searchInputEl = $state<HTMLInputElement | null>(null)
+
+  let filesLoading = $state(false)
+  let syncingAll = $state(false)
+
+  let previewFile = $state<FileItem | null>(null)
+  let toast = $state<{ kind: 'ok' | 'err'; text: string } | null>(null)
+
+  let dragDepth = $state(0)
+  let uploadJobs = $state<UploadJob[]>([])
+  let dockCollapsed = $state(false)
+
+  let legacyScopeAccounts = $derived(accounts.filter((a) => a.scopeMode === 'drive_file'))
+  let displayedFiles = $derived(navSection === 'trash' ? trashedFiles : allActiveFiles)
+  let allExpanded = $derived(allFolders.length > 0 && expandedIds.size >= allFolders.length)
+
+  function showToast(kind: 'ok' | 'err', text: string) {
+    toast = { kind, text }
+    setTimeout(() => {
+      if (toast?.text === text) toast = null
+    }, 3200)
+  }
+
+  function snapshotRoute(): RouteState {
+    return {
+      section: navSection,
+      folderId: currentFolderId,
+      accountId: selectedAccountId,
+      kind: '',
+      q: searchQuery,
+      previewId: previewFileId,
+      settingsTab: activeSettingsTab,
+    }
+  }
+
+  $effect(() => {
+    if (!authenticated) {
+      document.title = 'Tessera'
+    } else if (previewFile) {
+      document.title = `${previewFile.name} · Tessera`
+    } else if (navSection === 'trash') {
+      document.title = 'Trash · Tessera'
+    } else {
+      document.title = 'My Drive Files · Tessera'
+    }
+  })
+
+  onMount(() => {
+    const params = new URLSearchParams(window.location.search)
+    const oauthState = params.get('oauth')
+    if (oauthState === 'connected') {
+      const email = params.get('email') || 'Google Drive'
+      showToast('ok', `Added ${email}`)
+      window.history.replaceState(null, '', '/files')
+    } else if (oauthState === 'error') {
+      showToast('err', `Could not connect Google account: ${params.get('reason') || 'cancelled'}`)
+      window.history.replaceState(null, '', '/files')
+    }
+
+    const initialRoute = parseLocation()
+    if (initialRoute.section === 'activity') initialRoute.section = 'files'
+    syncStateVars(initialRoute)
+    const canonical = buildURL(initialRoute)
+    if (window.location.pathname + window.location.search !== canonical) {
+      window.history.replaceState(null, '', canonical)
+    }
+
+    const onPopState = () => {
+      pushedPreviewHistory = false
+      pushedSettingsHistory = false
+      const target = parseLocation()
+      if (target.section === 'activity') target.section = 'files'
+      void applyRouteTransition(target)
+    }
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (
+        e.key === '/' &&
+        authenticated &&
+        !previewFile &&
+        activeSettingsTab === null &&
+        document.activeElement?.tagName !== 'INPUT' &&
+        document.activeElement?.tagName !== 'TEXTAREA'
+      ) {
+        e.preventDefault()
+        searchInputEl?.focus()
+      }
+    }
+
+    window.addEventListener('popstate', onPopState)
+    window.addEventListener('keydown', onKeyDown)
+    void loadBootstrap()
+
+    return () => {
+      window.removeEventListener('popstate', onPopState)
+      window.removeEventListener('keydown', onKeyDown)
+    }
+  })
+
+  function syncStateVars(r: RouteState) {
+    navSection = r.section
+    currentFolderId = r.folderId
+    selectedAccountId = r.accountId
+    searchQuery = r.q
+    previewFileId = r.previewId
+    activeSettingsTab = r.settingsTab
+  }
+
+  async function applyRouteTransition(next: RouteState) {
+    const prev = snapshotRoute()
+    syncStateVars(next)
+    if (!authenticated) return
+
+    if (next.section === 'trash' && prev.section !== 'trash') {
+      await loadTrash()
+    }
+    await resolvePreviewTarget(next.previewId)
+  }
+
+  function navigate(patch: Partial<RouteState>, opts: { replace?: boolean } = {}) {
+    const next: RouteState = {
+      ...snapshotRoute(),
+      ...patch,
+    }
+    if (next.section !== 'files') {
+      next.folderId = ''
+    }
+    const targetURL = buildURL(next)
+    const currentURL = window.location.pathname + window.location.search
+    if (targetURL !== currentURL) {
+      if (opts.replace) {
+        window.history.replaceState(null, '', targetURL)
+      } else {
+        window.history.pushState(null, '', targetURL)
+      }
+    }
+    void applyRouteTransition(next)
+  }
+
+  async function resolvePreviewTarget(targetId: string) {
+    if (!targetId) {
+      previewFile = null
+      return
+    }
+    if (previewFile?.id === targetId) return
+    const found =
+      allActiveFiles.find((f) => f.id === targetId) || trashedFiles.find((f) => f.id === targetId)
+    if (found) {
+      previewFile = found
+      return
+    }
+    try {
+      const res = await apiRequest<{ file: FileItem }>(`/api/files/${encodeURIComponent(targetId)}`)
+      if (previewFileId === targetId) {
+        previewFile = res.file
+      }
+    } catch {
+      previewFile = null
+    }
+  }
+
+  function openPreview(file: FileItem) {
+    previewFile = file
+    pushedPreviewHistory = true
+    navigate({ previewId: file.id })
+  }
+
+  function closePreview() {
+    if (pushedPreviewHistory && previewFileId) {
+      pushedPreviewHistory = false
+      window.history.back()
+      return
+    }
+    pushedPreviewHistory = false
+    navigate({ previewId: '' }, { replace: true })
+  }
+
+  function openSettings(tab: SettingsTab = 'drives') {
+    const alreadyOpen = activeSettingsTab !== null
+    if (!alreadyOpen) pushedSettingsHistory = true
+    navigate({ settingsTab: tab }, { replace: alreadyOpen })
+  }
+
+  function closeSettings() {
+    if (pushedSettingsHistory && activeSettingsTab !== null) {
+      pushedSettingsHistory = false
+      window.history.back()
+      return
+    }
+    pushedSettingsHistory = false
+    navigate({ settingsTab: null }, { replace: true })
+  }
+
+  function toggleFolder(id: string) {
+    const next = new Set(expandedIds)
+    if (next.has(id)) next.delete(id)
+    else next.add(id)
+    expandedIds = next
+  }
+
+  function toggleExpandAll() {
+    if (allExpanded) {
+      expandedIds = new Set()
+    } else {
+      expandedIds = new Set(allFolders.map((f) => f.id))
+    }
+  }
+
+  async function loadBootstrap() {
+    bootLoading = true
+    try {
+      const data = await apiRequest<BootstrapState>('/api/bootstrap')
+      hasOwner = data.hasOwner
+      authenticated = data.authenticated
+      username = data.username || ''
+      tailscale = data.tailscale
+      if (data.csrfToken) setCSRFToken(data.csrfToken)
+      if (data.authenticated) {
+        await refreshWorkspace()
+        await resolvePreviewTarget(previewFileId)
+      }
+    } catch (err: any) {
+      authErr = err.message || 'Could not reach server'
+    } finally {
+      bootLoading = false
+    }
+  }
+
+  async function submitAuth(e: Event) {
+    e.preventDefault()
+    authBusy = true
+    authErr = ''
+    try {
+      const endpoint = hasOwner ? '/api/auth/login' : '/api/auth/setup'
+      const res = await apiRequest<{ username: string; csrfToken: string }>(endpoint, {
+        method: 'POST',
+        body: JSON.stringify({ username: authUser, password: authPass }),
+      })
+      setCSRFToken(res.csrfToken)
+      username = res.username
+      hasOwner = true
+      authenticated = true
+      authPass = ''
+      await refreshWorkspace()
+      await resolvePreviewTarget(previewFileId)
+    } catch (err: any) {
+      authErr = err.message
+    } finally {
+      authBusy = false
+    }
+  }
+
+  async function logout() {
+    try {
+      await apiRequest('/api/auth/logout', { method: 'POST' })
+    } catch {
+      // ignore
+    }
+    authenticated = false
+    setCSRFToken('')
+  }
+
+  async function loadAccounts() {
+    const res = await apiRequest<{
+      accounts: DriveAccount[]
+      pool: PoolSummary
+      routingPolicy: RoutingPolicy
+    }>('/api/accounts')
+    accounts = res.accounts
+    pool = res.pool
+    routingPolicy = res.routingPolicy
+  }
+
+  async function loadFullTree() {
+    filesLoading = true
+    try {
+      const res = await apiRequest<{ files: FileItem[]; folders: FolderItem[] }>('/api/files?all=1')
+      allActiveFiles = res.files
+      allFolders = res.folders
+    } finally {
+      filesLoading = false
+    }
+  }
+
+  async function loadTrash() {
+    const res = await apiRequest<{ files: FileItem[] }>('/api/files?trashed=1')
+    trashedFiles = res.files
+  }
+
+  async function refreshWorkspace() {
+    const tasks: Promise<unknown>[] = [loadAccounts(), loadFullTree()]
+    if (navSection === 'trash') tasks.push(loadTrash())
+    await Promise.all(tasks)
+  }
+
+  async function syncAllDrives() {
+    syncingAll = true
+    try {
+      const res = await apiRequest<{ errors?: string[] }>('/api/accounts/sync-all', { method: 'POST' })
+      await refreshWorkspace()
+      if (res.errors && res.errors.length > 0) {
+        showToast('err', `Refreshed with warnings: ${res.errors.join('; ')}`)
+      } else {
+        showToast('ok', 'Files refreshed from Google Drive.')
+      }
+    } catch (err: any) {
+      showToast('err', err.message)
+    } finally {
+      syncingAll = false
+    }
+  }
+
+  function handleSearchInput(q: string) {
+    searchQuery = q
+    const next: RouteState = { ...snapshotRoute(), q }
+    window.history.replaceState(null, '', buildURL(next))
+  }
+
+  function triggerUploadPicker(folderId: string | null) {
+    if (accounts.length === 0) {
+      openSettings('drives')
+      return
+    }
+    pendingUploadFolderId = folderId
+    if (folderId) {
+      const next = new Set(expandedIds)
+      next.add(folderId)
+      expandedIds = next
+    }
+    fileInputEl?.click()
+  }
+
+  async function enqueueUploads(input: FileList | File[], explicitFolderId?: string | null) {
+    const arr = Array.from(input)
+    if (arr.length === 0) return
+    if (accounts.length === 0) {
+      openSettings('drives')
+      return
+    }
+
+    dockCollapsed = false
+    const targetFolder =
+      explicitFolderId !== undefined
+        ? explicitFolderId
+        : navSection === 'files'
+          ? currentFolderId || null
+          : null
+    const pinnedAcc = uploadTargetAccountId || null
+
+    const createdJobs: UploadJob[] = arr.map((f, idx) => ({
+      id: `${Date.now()}-${idx}-${f.name}`,
+      fileName: f.name,
+      sizeBytes: f.size,
+      progress: 0,
+      status: 'queued',
+    }))
+    uploadJobs = [...createdJobs, ...uploadJobs]
+
+    for (let i = 0; i < arr.length; i++) {
+      const file = arr[i]
+      const jobId = createdJobs[i].id
+      updateJob(jobId, { status: 'uploading', progress: 1 })
+      try {
+        const uploaded = await uploadFileWithProgress(
+          file,
+          { folderId: targetFolder, targetAccountId: pinnedAcc },
+          (pct) => updateJob(jobId, { progress: pct })
+        )
+        updateJob(jobId, {
+          status: 'done',
+          progress: 100,
+          routedAlias: uploaded.accountAlias,
+          routedEmail: uploaded.accountEmail,
+          routedColor: uploaded.accountColor,
+        })
+        await Promise.all([loadAccounts(), loadFullTree()])
+      } catch (err: any) {
+        updateJob(jobId, {
+          status: 'error',
+          errorMessage: err.message || 'Upload failed',
+        })
+      }
+    }
+  }
+
+  function updateJob(id: string, patch: Partial<UploadJob>) {
+    uploadJobs = uploadJobs.map((j) => (j.id === id ? { ...j, ...patch } : j))
+  }
+</script>
+
+<svelte:window
+  ondragenter={(e) => {
+    if (authenticated && e.dataTransfer?.types.includes('Files')) {
+      e.preventDefault()
+      dragDepth += 1
+    }
+  }}
+  ondragover={(e) => {
+    if (authenticated) e.preventDefault()
+  }}
+  ondragleave={(e) => {
+    if (authenticated) {
+      e.preventDefault()
+      dragDepth = Math.max(0, dragDepth - 1)
+    }
+  }}
+  ondrop={(e) => {
+    if (!authenticated) return
+    e.preventDefault()
+    dragDepth = 0
+    if (e.dataTransfer?.files && e.dataTransfer.files.length > 0) {
+      void enqueueUploads(e.dataTransfer.files)
+    }
+  }}
+/>
+
+{#if toast}
+  <div class="toast-banner" class:err={toast.kind === 'err'}>
+    <span>{toast.text}</span>
+    <button onclick={() => (toast = null)} aria-label="Dismiss">✕</button>
+  </div>
+{/if}
+
+{#if bootLoading}
+  <main class="center-screen">
+    <div class="loader-tile">Loading your files…</div>
+  </main>
+
+{:else if !authenticated}
+  <main class="center-screen">
+    <form class="compact-auth" onsubmit={submitAuth}>
+      <div class="auth-brand">
+        <span class="brand-mark"></span>
+        <h1>My Drive Files</h1>
+      </div>
+      <p class="auth-sub">
+        {hasOwner
+          ? 'Enter your password to view all your Google Drive files.'
+          : 'Create a username and password to get started.'}
+      </p>
+
+      {#if authErr}
+        <div class="auth-error">{authErr}</div>
+      {/if}
+
+      <label class="auth-lbl">
+        <span>Username</span>
+        <input class="input" bind:value={authUser} autocomplete="username" required />
+      </label>
+
+      <label class="auth-lbl">
+        <span>Password</span>
+        <input
+          class="input"
+          type="password"
+          placeholder={hasOwner ? 'Your password' : 'At least 8 characters'}
+          bind:value={authPass}
+          autocomplete={hasOwner ? 'current-password' : 'new-password'}
+          minlength="8"
+          required
+        />
+      </label>
+
+      <button class="btn btn-primary auth-submit" type="submit" disabled={authBusy}>
+        {authBusy ? 'Signing in…' : hasOwner ? 'Sign In' : 'Save & Continue'}
+      </button>
+    </form>
+  </main>
+
+{:else}
+  <div class="app-frame">
+    {#if dragDepth > 0}
+      <div class="drop-overlay">Drop files anywhere to upload</div>
+    {/if}
+
+    <!-- Responsive Header -->
+    <header class="topbar">
+      <div class="bar-primary">
+        <button
+          class="brand-btn"
+          onclick={() => navigate({ section: 'files', folderId: '', accountId: '', q: '', previewId: '' })}
+        >
+          <span class="brand-mark"></span>
+          <strong>My Drives</strong>
+        </button>
+
+        <!-- Search input (inline on desktop, full-width second row on mobile) -->
+        <div class="search-box desktop-search">
+          <input
+            bind:this={searchInputEl}
+            class="search-in"
+            type="search"
+            placeholder="Search files or folders…"
+            value={searchQuery}
+            oninput={(e) => handleSearchInput((e.currentTarget as HTMLInputElement).value)}
+          />
+          {#if searchQuery}
+            <button class="clear-q" onclick={() => handleSearchInput('')} aria-label="Clear search">✕</button>
+          {/if}
+        </div>
+
+        <div class="top-actions">
+          <input
+            bind:this={fileInputEl}
+            type="file"
+            multiple
+            hidden
+            onchange={(e) => {
+              const list = (e.currentTarget as HTMLInputElement).files
+              if (list && list.length > 0) void enqueueUploads(list, pendingUploadFolderId)
+              pendingUploadFolderId = null
+              ;(e.currentTarget as HTMLInputElement).value = ''
+            }}
+          />
+
+          {#if accounts.length > 1}
+            <select
+              class="route-select"
+              bind:value={uploadTargetAccountId}
+              aria-label="Choose which Google account email receives uploads"
+            >
+              <option value="">Auto-pick Drive</option>
+              {#each accounts as acc (acc.id)}
+                <option value={acc.id}>
+                  {acc.email}{acc.availableBytes !== null ? ` (${formatBytes(acc.availableBytes)} free)` : ''}
+                </option>
+              {/each}
+            </select>
+          {/if}
+
+          <button class="btn btn-sm btn-primary" onclick={() => triggerUploadPicker(currentFolderId || null)}>
+            + Upload
+          </button>
+          <button
+            class="btn btn-sm"
+            onclick={syncAllDrives}
+            disabled={syncingAll || accounts.length === 0}
+            title="Refresh file list from Google Drive"
+          >
+            {syncingAll ? 'Refreshing…' : '↻ Refresh'}
+          </button>
+          <button class="btn btn-sm" onclick={() => openSettings('drives')}>
+            Accounts
+          </button>
+        </div>
+      </div>
+
+      <!-- Mobile full-width search bar -->
+      <div class="mobile-search">
+        <input
+          class="search-in"
+          type="search"
+          placeholder="Search files or folders…"
+          value={searchQuery}
+          oninput={(e) => handleSearchInput((e.currentTarget as HTMLInputElement).value)}
+        />
+        {#if searchQuery}
+          <button class="clear-q" onclick={() => handleSearchInput('')} aria-label="Clear search">✕</button>
+        {/if}
+      </div>
+
+      <!-- Scrollable Account Filter & Expand Strip -->
+      {#if accounts.length > 0}
+        <div class="filter-strip">
+          <button
+            class="acc-chip"
+            class:active={selectedAccountId === '' && navSection === 'files'}
+            onclick={() => navigate({ section: 'files', accountId: '' })}
+          >
+            All Accounts ({allActiveFiles.length})
+          </button>
+
+          {#each accounts as acc (acc.id)}
+            <button
+              class="acc-chip"
+              class:active={selectedAccountId === acc.id}
+              onclick={() =>
+                navigate({
+                  section: 'files',
+                  accountId: selectedAccountId === acc.id ? '' : acc.id,
+                })}
+            >
+              <i style="background: {acc.color};"></i>
+              <span>{acc.email}</span>
+            </button>
+          {/each}
+
+          {#if navSection === 'files' && allFolders.length > 0}
+            <button class="acc-chip subtle-chip" onclick={toggleExpandAll}>
+              {allExpanded ? 'Collapse Folders' : 'Expand All Folders'}
+            </button>
+          {/if}
+        </div>
+      {/if}
+    </header>
+
+    {#if legacyScopeAccounts.length > 0}
+      <div class="reconnect-strip">
+        <span>
+          Tap <strong>Reconnect</strong> on {legacyScopeAccounts.map((a) => a.email).join(', ')} so existing Google Drive folders appear here.
+        </span>
+        <button class="btn btn-sm btn-primary" onclick={() => openSettings('drives')}>
+          Reconnect
+        </button>
+      </div>
+    {/if}
+
+    <!-- Unified File Tree -->
+    <FileTree
+      files={displayedFiles}
+      folders={allFolders}
+      {accounts}
+      {selectedAccountId}
+      rootFolderId={currentFolderId}
+      viewSection={navSection === 'trash' ? 'trash' : 'files'}
+      {searchQuery}
+      {expandedIds}
+      loading={filesLoading}
+      onToggleFolder={toggleFolder}
+      onFocusFolder={(id) => navigate({ section: 'files', folderId: id })}
+      onSelectFile={openPreview}
+      onUploadToFolder={(fid) => triggerUploadPicker(fid)}
+      onRefresh={refreshWorkspace}
+      onOpenConnectDrive={() => openSettings('drives')}
+      onNotifyCopied={() => showToast('ok', 'Google Drive link copied!')}
+    />
+
+    <!-- Clean Human Footer -->
+    <footer class="statusbar">
+      <div class="status-left">
+        <span>
+          {formatBytes(pool.usedBytes)} used of {pool.hasUnlimited ? 'Unlimited' : formatBytes(pool.totalBytes)}
+        </span>
+        <span class="dot-sep">·</span>
+        <span>{allActiveFiles.length} {allActiveFiles.length === 1 ? 'file' : 'files'}</span>
+      </div>
+
+      <div class="status-right">
+        <button
+          class="footer-btn"
+          class:active={navSection === 'trash'}
+          onclick={() => navigate({ section: navSection === 'trash' ? 'files' : 'trash' })}
+        >
+          {navSection === 'trash' ? '← Back to Files' : 'Trash'}
+        </button>
+        <button class="footer-btn" onclick={logout}>Sign Out</button>
+      </div>
+    </footer>
+  </div>
+{/if}
+
+{#if previewFile}
+  <PreviewModal
+    file={previewFile}
+    onClose={closePreview}
+    onNotifyCopied={() => showToast('ok', 'Google Drive link copied!')}
+  />
+{/if}
+
+{#if activeSettingsTab !== null}
+  <SettingsModal
+    initialTab={activeSettingsTab}
+    {accounts}
+    {routingPolicy}
+    {tailscale}
+    onTabChange={(tab) => navigate({ settingsTab: tab }, { replace: true })}
+    onClose={closeSettings}
+    onRefreshAll={refreshWorkspace}
+  />
+{/if}
+
+<UploadDrawer
+  jobs={uploadJobs}
+  collapsed={dockCollapsed}
+  onToggleCollapse={() => (dockCollapsed = !dockCollapsed)}
+  onClearCompleted={() => {
+    uploadJobs = uploadJobs.filter((j) => j.status === 'uploading' || j.status === 'queued')
+  }}
+/>
+
+<style>
+  .center-screen {
+    min-height: 100dvh;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 20px;
+  }
+
+  .loader-tile {
+    font-size: 15px;
+    color: var(--ink-secondary);
+  }
+
+  .compact-auth {
+    width: 100%;
+    max-width: 380px;
+    padding: 28px 24px;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius-lg);
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+
+  .auth-brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .auth-brand h1 {
+    font-size: 23px;
+  }
+
+  .auth-sub {
+    margin: 0;
+    font-size: 14px;
+    color: var(--ink-secondary);
+  }
+
+  .auth-lbl {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    font-size: 13.5px;
+    font-weight: 600;
+  }
+
+  .auth-submit {
+    min-height: 44px;
+    margin-top: 4px;
+    font-size: 15px;
+  }
+
+  .auth-error {
+    padding: 9px 12px;
+    border-radius: 8px;
+    background: rgba(226, 85, 85, 0.16);
+    color: #ffbaba;
+    font-size: 13.5px;
+  }
+
+  /* Dynamic viewport height handles iOS/Android browser bars cleanly */
+  .app-frame {
+    height: 100dvh;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    background: var(--bg-canvas);
+  }
+
+  .topbar {
+    background: #151917;
+    border-bottom: 1px solid var(--border-subtle);
+    padding: 10px 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 9px;
+    flex-shrink: 0;
+  }
+
+  .bar-primary {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+  }
+
+  .brand-btn {
+    background: none;
+    border: 0;
+    padding: 0;
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    cursor: pointer;
+    font-family: var(--font-display);
+    font-size: 18px;
+    flex-shrink: 0;
+  }
+
+  .brand-mark {
+    width: 12px;
+    height: 12px;
+    border-radius: 3px;
+    background: var(--accent-terra);
+    display: inline-block;
+  }
+
+  .search-box {
+    position: relative;
+    flex: 1;
+    max-width: 440px;
+  }
+
+  .mobile-search {
+    display: none;
+    position: relative;
+  }
+
+  .search-in {
+    width: 100%;
+    height: 38px;
+    padding: 0 34px 0 13px;
+    border-radius: 8px;
+    border: 1px solid var(--border-strong);
+    background: #0e110f;
+    font-size: 14.5px;
+    outline: none;
+  }
+  .search-in:focus {
+    border-color: var(--border-focus);
+  }
+
+  .clear-q {
+    position: absolute;
+    right: 4px;
+    top: 50%;
+    transform: translateY(-50%);
+    width: 30px;
+    height: 30px;
+    background: none;
+    border: 0;
+    color: var(--ink-secondary);
+    cursor: pointer;
+    font-size: 14px;
+  }
+
+  .top-actions {
+    margin-left: auto;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-shrink: 0;
+  }
+
+  .route-select {
+    height: 34px;
+    padding: 0 9px;
+    border-radius: 8px;
+    border: 1px solid var(--border-subtle);
+    background: #101311;
+    font-size: 13px;
+    color: var(--ink-primary);
+    max-width: 225px;
+    text-overflow: ellipsis;
+  }
+
+  .filter-strip {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    overflow-x: auto;
+    padding-bottom: 2px;
+    scrollbar-width: none;
+  }
+  .filter-strip::-webkit-scrollbar {
+    display: none;
+  }
+
+  .acc-chip {
+    height: 32px;
+    padding: 0 12px;
+    border-radius: 999px;
+    border: 1px solid var(--border-subtle);
+    background: #101311;
+    color: var(--ink-secondary);
+    font-size: 13px;
+    font-weight: 500;
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    cursor: pointer;
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+  .acc-chip:hover {
+    color: var(--ink-primary);
+    border-color: var(--border-strong);
+  }
+  .acc-chip.active {
+    background: rgba(242, 237, 226, 0.13);
+    border-color: rgba(242, 237, 226, 0.4);
+    color: var(--ink-primary);
+    font-weight: 600;
+  }
+  .acc-chip.subtle-chip {
+    margin-left: auto;
+    background: transparent;
+  }
+  .acc-chip i {
+    width: 8px;
+    height: 8px;
+    border-radius: 2.5px;
+    display: inline-block;
+  }
+
+  .reconnect-strip {
+    padding: 10px 16px;
+    background: rgba(230, 175, 46, 0.12);
+    border-bottom: 1px solid rgba(230, 175, 46, 0.32);
+    color: #f6df9d;
+    font-size: 13.5px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 12px;
+    flex-wrap: wrap;
+    flex-shrink: 0;
+  }
+
+  .statusbar {
+    min-height: 36px;
+    padding: 6px 16px;
+    padding-bottom: calc(6px + env(safe-area-inset-bottom, 0px));
+    background: #141816;
+    border-top: 1px solid var(--border-subtle);
+    font-size: 12.5px;
+    color: var(--ink-secondary);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-shrink: 0;
+  }
+
+  .status-left,
+  .status-right {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+
+  .dot-sep {
+    opacity: 0.45;
+  }
+
+  .footer-btn {
+    background: none;
+    border: 0;
+    padding: 4px 8px;
+    border-radius: 6px;
+    font: inherit;
+    font-weight: 600;
+    color: var(--ink-secondary);
+    cursor: pointer;
+  }
+  .footer-btn:hover,
+  .footer-btn.active {
+    color: var(--ink-primary);
+    background: rgba(255, 255, 255, 0.06);
+  }
+
+  .drop-overlay {
+    position: fixed;
+    inset: 0;
+    z-index: 95;
+    background: rgba(10, 12, 11, 0.84);
+    border: 3px dashed var(--accent-terra);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 17px;
+    font-weight: 600;
+    pointer-events: none;
+  }
+
+  .toast-banner {
+    position: fixed;
+    bottom: calc(48px + env(safe-area-inset-bottom, 0px));
+    left: 50%;
+    transform: translateX(-50%);
+    z-index: 120;
+    padding: 10px 16px;
+    border-radius: 999px;
+    background: #1f2e22;
+    border: 1px solid rgba(132, 169, 140, 0.55);
+    color: #dcf5e0;
+    font-size: 13.5px;
+    font-weight: 600;
+    box-shadow: var(--shadow-panel);
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    white-space: nowrap;
+    max-width: calc(100vw - 24px);
+  }
+  .toast-banner.err {
+    background: #301a1a;
+    border-color: rgba(226, 85, 85, 0.55);
+    color: #ffd0d0;
+    border-radius: 10px;
+    white-space: normal;
+  }
+  .toast-banner button {
+    background: none;
+    border: 0;
+    padding: 2px 4px;
+    cursor: pointer;
+  }
+
+  @media (max-width: 820px) {
+    .topbar {
+      padding: 10px 12px;
+      gap: 8px;
+    }
+    .desktop-search {
+      display: none;
+    }
+    .mobile-search {
+      display: block;
+    }
+    .search-in {
+      height: 42px;
+      font-size: 16px;
+    }
+    .bar-primary {
+      flex-wrap: wrap;
+    }
+    .top-actions {
+      flex-wrap: wrap;
+    }
+    .route-select {
+      height: 38px;
+      font-size: 14px;
+      max-width: 190px;
+    }
+    .acc-chip {
+      height: 35px;
+      font-size: 13.5px;
+    }
+    .acc-chip.subtle-chip {
+      margin-left: 0;
+    }
+  }
+</style>
