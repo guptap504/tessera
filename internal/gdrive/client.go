@@ -636,6 +636,16 @@ func (c *Client) FetchMyDriveRootID(ctx context.Context, accessToken string) (st
 // ListOwnedDriveTree performs a metadata-only scan of all non-trashed folders and files
 // owned by the user in Google Drive. Zero file bytes are downloaded.
 func (c *Client) ListOwnedDriveTree(ctx context.Context, accessToken string) ([]RemoteFolder, []RemoteFile, error) {
+	return c.ListOwnedDriveTreeProgress(ctx, accessToken, nil)
+}
+
+// ListOwnedDriveTreeProgress performs a metadata-only scan of all non-trashed folders and files,
+// invoking onProgress after each page so callers can surface live sync progress.
+func (c *Client) ListOwnedDriveTreeProgress(
+	ctx context.Context,
+	accessToken string,
+	onProgress func(foldersFound, filesFound int),
+) ([]RemoteFolder, []RemoteFile, error) {
 	q := "'me' in owners and trashed = false"
 	var folders []RemoteFolder
 	var files []RemoteFile
@@ -716,6 +726,10 @@ func (c *Client) ListOwnedDriveTree(ctx context.Context, accessToken string) ([]
 				Parents:     item.Parents,
 				CreatedAt:   created,
 			})
+		}
+
+		if onProgress != nil {
+			onProgress(len(folders), len(files))
 		}
 
 		if parsed.NextPageToken == "" {

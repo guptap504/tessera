@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"tessera/internal/router"
+	"tessera/internal/search"
 	"tessera/internal/store"
 )
 
@@ -83,6 +84,7 @@ func (s *Server) handleCreateFolder(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "DB_ERROR", "Failed to create folder.")
 		return
 	}
+	_ = s.index.RefreshMetadata(r.Context(), s.store)
 	_ = s.store.LogActivity(r.Context(), "FOLDER_CREATED", "Created unified folder "+folder.Name, "")
 	writeJSON(w, http.StatusCreated, map[string]any{"folder": folder})
 }
@@ -117,6 +119,7 @@ func (s *Server) handleUpdateFolder(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "DB_ERROR", "Failed to update folder.")
 		return
 	}
+	_ = s.index.RefreshMetadata(r.Context(), s.store)
 	writeJSON(w, http.StatusOK, map[string]any{"folder": updated})
 }
 
@@ -135,24 +138,155 @@ func (s *Server) handleDeleteFolder(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "DB_ERROR", "Failed to delete folder.")
 		return
 	}
+	_ = s.index.Rebuild(r.Context(), s.store)
 	_ = s.store.LogActivity(r.Context(), "FOLDER_DELETED", fmt.Sprintf("Deleted folder %s (contained files moved to Trash)", folder.Name), "")
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+func parsePositiveInt(raw string, def int) int {
+	if raw == "" {
+		return def
+	}
+	v, err := strconv.Atoi(strings.TrimSpace(raw))
+	if err != nil || v < 0 {
+		return def
+	}
+	return v
+}
+
+// handleListTree returns O(1) pre-aggregated child folders and paginated direct files for a tree level.
+func (s *Server) handleListTree(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	sortBy := strings.TrimSpace(q.Get("sortBy"))
+	if sortBy == "" {
+		sortBy = "name"
+	}
+	sortDir := strings.ToLower(strings.TrimSpace(q.Get("sortDir")))
+	sortAsc := true
+	if sortDir == "desc" {
+		sortAsc = false
+	} else if sortDir == "" && (sortBy == "size" || sortBy == "date") {
+		sortAsc = false
+	}
+
+	res, err := s.index.ListTreeLevel(r.Context(), s.store, search.TreeQuery{
+		ParentFolderID: strings.TrimSpace(q.Get("parentId")),
+		AccountID:      strings.TrimSpace(q.Get("accountId")),
+		Trashed:        q.Get("trashed") == "1",
+		SortBy:         sortBy,
+		SortAsc:        sortAsc,
+		Offset:         parsePositiveInt(q.Get("offset"), 0),
+		Limit:          parsePositiveInt(q.Get("limit"), 200),
+	})
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "DB_ERROR", "Failed to load file tree level.")
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+// handleSearch executes multi-core fzf extended fuzzy search over up to millions of indexed files & folders.
+func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	res, err := s.index.Search(r.Context(), s.store, search.SearchOptions{
+		Query:        q.Get("q"),
+		AccountID:    strings.TrimSpace(q.Get("accountId")),
+		RootFolderID: strings.TrimSpace(q.Get("folderId")),
+		Kind:         strings.TrimSpace(q.Get("kind")),
+		Trashed:      q.Get("trashed") == "1",
+		Offset:       parsePositiveInt(q.Get("offset"), 0),
+		Limit:        parsePositiveInt(q.Get("limit"), 200),
+	})
+	if err != nil {
+		if errors.Is(err, context.Canceled) {
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, "SEARCH_ERROR", "Search failed.")
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
 }
 
 func (s *Server) handleListFiles(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	q := r.URL.Query()
 	folderID := strings.TrimSpace(q.Get("folderId"))
+	accountID := strings.TrimSpace(q.Get("accountId"))
+	kind := strings.TrimSpace(q.Get("kind"))
+	queryStr := strings.TrimSpace(q.Get("q"))
 	trashed := q.Get("trashed") == "1"
 	allLevels := q.Get("all") == "1"
+	limit := parsePositiveInt(q.Get("limit"), 500)
+	if limit > 2000 {
+		limit = 2000
+	}
+	offset := parsePositiveInt(q.Get("offset"), 0)
+
+	// Route query searches through the in-memory fzf engine instead of an unbounded SQL LIKE table scan
+	if queryStr != "" {
+		sr, err := s.index.Search(ctx, s.store, search.SearchOptions{
+			Query:        queryStr,
+			AccountID:    accountID,
+			RootFolderID: folderID,
+			Kind:         kind,
+			Trashed:      trashed,
+			Offset:       offset,
+			Limit:        limit,
+		})
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "SEARCH_ERROR", "Failed to search files.")
+			return
+		}
+		files := make([]store.FileView, 0, len(sr.Files))
+		for _, h := range sr.Files {
+			files = append(files, h.File)
+		}
+		folders := make([]store.Folder, 0, len(sr.Folders))
+		for _, fh := range sr.Folders {
+			folders = append(folders, fh.Folder)
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"files":       files,
+			"folders":     folders,
+			"breadcrumbs": []store.Folder{},
+			"totalFiles":  sr.TotalFileMatches,
+		})
+		return
+	}
+
+	// Single-level browse uses the O(1) CSR tree index
+	if !allLevels && kind == "" {
+		treeRes, err := s.index.ListTreeLevel(ctx, s.store, search.TreeQuery{
+			ParentFolderID: folderID,
+			AccountID:      accountID,
+			Trashed:        trashed,
+			SortBy:         "date",
+			SortAsc:        false,
+			Offset:         offset,
+			Limit:          limit,
+		})
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "DB_ERROR", "Failed to list files.")
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"files":       treeRes.Files,
+			"folders":     treeRes.Folders,
+			"breadcrumbs": treeRes.Breadcrumbs,
+			"totalFiles":  treeRes.TotalDirectFiles,
+		})
+		return
+	}
 
 	filter := store.FileFilter{
-		Query:     q.Get("q"),
-		AccountID: strings.TrimSpace(q.Get("accountId")),
+		Query:     queryStr,
+		AccountID: accountID,
 		FolderID:  folderID,
 		AllLevels: allLevels,
-		Kind:      strings.TrimSpace(q.Get("kind")),
+		Kind:      kind,
 		Trashed:   trashed,
+		Limit:     limit,
+		Offset:    offset,
 	}
 
 	files, err := s.store.ListFiles(ctx, filter)
@@ -164,19 +298,10 @@ func (s *Server) handleListFiles(w http.ResponseWriter, r *http.Request) {
 	var folders []store.Folder
 	var breadcrumbs []store.Folder
 	if !trashed {
-		if allLevels {
-			if folderID != "" {
-				breadcrumbs, _ = s.store.GetFolderBreadcrumbs(ctx, folderID)
-			}
-			folders, _ = s.store.ListFoldersFiltered(ctx, nil, true, filter.AccountID)
-		} else if filter.Query == "" && filter.Kind == "" {
-			var parentPtr *string
-			if folderID != "" {
-				parentPtr = &folderID
-				breadcrumbs, _ = s.store.GetFolderBreadcrumbs(ctx, folderID)
-			}
-			folders, _ = s.store.ListFoldersFiltered(ctx, parentPtr, false, filter.AccountID)
+		if folderID != "" {
+			breadcrumbs, _ = s.store.GetFolderBreadcrumbs(ctx, folderID)
 		}
+		folders, _ = s.store.ListRawFolders(ctx)
 	}
 	if folders == nil {
 		folders = []store.Folder{}
@@ -256,6 +381,9 @@ func (l *limitCountReader) Read(p []byte) (int, error) {
 // handleStreamUpload pipes multipart file bytes directly to the selected Google Drive account
 // without buffering the file in RAM or writing temporary disk files.
 func (s *Server) handleStreamUpload(w http.ResponseWriter, r *http.Request) {
+	s.activeUploads.Add(1)
+	defer s.activeUploads.Add(-1)
+
 	ctx := r.Context()
 	q := r.URL.Query()
 	folderID := strings.TrimSpace(q.Get("folderId"))
@@ -387,6 +515,8 @@ func (s *Server) handleStreamUpload(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
+		_ = s.index.UpsertSingleFile(ctx, s.store, savedFile.ID)
+
 		// Refresh account quota so subsequent uploads and the mosaic bar stay accurate
 		_ = s.syncAccountQuotaAndFiles(ctx, chosenAcc.ID, false)
 		_ = s.store.LogActivity(ctx, "FILE_UPLOADED", fmt.Sprintf("Uploaded %s (%s) -> %s", savedFile.Name, humanBytes(savedFile.SizeBytes), chosenAcc.Alias), chosenAcc.Email)
@@ -516,6 +646,7 @@ func (s *Server) handleUpdateFile(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "DB_ERROR", "Failed to update file.")
 		return
 	}
+	_ = s.index.UpsertSingleFile(ctx, s.store, updated.ID)
 	_ = s.store.LogActivity(ctx, "FILE_UPDATED", "Updated "+updated.Name, updated.AccountEmail)
 	writeJSON(w, http.StatusOK, map[string]any{"file": updated})
 }
@@ -541,6 +672,7 @@ func (s *Server) handleTrashFile(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "DB_ERROR", "Failed to trash file.")
 		return
 	}
+	_ = s.index.UpsertSingleFile(ctx, s.store, id)
 	_ = s.store.LogActivity(ctx, "FILE_TRASHED", "Moved "+fileRec.Name+" to Trash", fileRec.AccountEmail)
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
@@ -566,6 +698,7 @@ func (s *Server) handleRestoreFile(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "DB_ERROR", "Failed to restore file.")
 		return
 	}
+	_ = s.index.UpsertSingleFile(ctx, s.store, id)
 	_ = s.store.LogActivity(ctx, "FILE_RESTORED", "Restored "+fileRec.Name+" from Trash", fileRec.AccountEmail)
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
@@ -597,9 +730,13 @@ func (s *Server) handleDeleteFilePermanent(w http.ResponseWriter, r *http.Reques
 		writeErr(w, http.StatusBadGateway, "DRIVE_DELETE_FAILED", err.Error())
 		return
 	}
+	idxRow, hasIdxRow := s.store.GetIndexFileByID(ctx, id)
 	if err := s.store.DeleteFileRecord(ctx, id); err != nil {
 		writeErr(w, http.StatusInternalServerError, "DB_ERROR", "Deleted remotely, failed to remove index entry.")
 		return
+	}
+	if hasIdxRow == nil {
+		_ = s.index.DeleteSingleFileByRowID(ctx, s.store, idxRow.RowID)
 	}
 	_ = s.syncAccountQuotaAndFiles(ctx, fileRec.AccountID, false)
 	_ = s.store.LogActivity(ctx, "FILE_DELETED", "Permanently deleted "+fileRec.Name+" from Google Drive", fileRec.AccountEmail)

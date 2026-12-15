@@ -23,18 +23,26 @@ import (
 	"tessera/internal/server"
 	"tessera/internal/service"
 	"tessera/internal/store"
+	"tessera/internal/updater"
 )
 
-// Populated at compile time via -ldflags "-X main.buildOAuthClientID=... -X main.buildOAuthClientSecret=..."
+// Populated at compile time via -ldflags "-X main.buildVersion=... -X main.buildOAuthClientID=... -X main.buildOAuthClientSecret=..."
 var (
+	buildVersion           = "dev"
 	buildOAuthClientID     string
 	buildOAuthClientSecret string
 )
 
 func main() {
-	if len(os.Args) > 1 && os.Args[1] == "service" {
-		runServiceCLI(os.Args[2:])
-		return
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "version", "--version", "-version", "-v":
+			fmt.Printf("tessera %s (%s/%s)\n", buildVersion, runtime.GOOS, runtime.GOARCH)
+			return
+		case "service":
+			runServiceCLI(os.Args[2:])
+			return
+		}
 	}
 
 	addrFlag := flag.String("addr", "127.0.0.1:8480", "HTTP listen address (e.g. 127.0.0.1:8480 or 0.0.0.0:8480)")
@@ -83,6 +91,12 @@ func main() {
 	builtinClientID := firstNonEmpty(os.Getenv("OAUTH_CLIENT_ID"), buildOAuthClientID)
 	builtinClientSecret := firstNonEmpty(os.Getenv("OAUTH_CLIENT_SECRET"), buildOAuthClientSecret)
 
+	type selfUpdateTarget struct {
+		version string
+		exePath string
+	}
+	restartCh := make(chan selfUpdateTarget, 1)
+
 	srvHandler := server.New(st, vault, gdrive.NewClient(), server.Config{
 		ListenAddr:               listenAddr,
 		TailscaleOnly:            tailscaleOnly,
@@ -91,7 +105,15 @@ func main() {
 		StaticFS:                 staticAssets,
 		BuiltinOAuthClientID:     builtinClientID,
 		BuiltinOAuthClientSecret: builtinClientSecret,
+		AppVersion:               buildVersion,
+		OnSelfUpdateReady: func(newVersion, exePath string) {
+			select {
+			case restartCh <- selfUpdateTarget{version: newVersion, exePath: exePath}:
+			default:
+			}
+		},
 	})
+	defer srvHandler.Close()
 
 	httpSrv := &http.Server{
 		Addr:              listenAddr,
@@ -118,8 +140,20 @@ func main() {
 		if err != nil {
 			log.Fatalf("server stopped with error: %v", err)
 		}
+	case target := <-restartCh:
+		fmt.Printf("\nInstalling update %s — restarting Tessera...\n", target.version)
+		srvHandler.Close()
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		_ = httpSrv.Shutdown(ctx)
+		cancel()
+		_ = st.Close()
+		if err := updater.ExecOrSpawnSelf(target.exePath, os.Args, os.Environ()); err != nil {
+			log.Fatalf("failed to restart into updated binary %s: %v", target.exePath, err)
+		}
+		return
 	case sig := <-sigCh:
 		fmt.Printf("\nReceived %s, shutting down gracefully...\n", sig)
+		srvHandler.Close()
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		_ = httpSrv.Shutdown(ctx)
@@ -272,6 +306,7 @@ func printStartupBanner(listenAddr, dataDir string, tailscaleOnly, hasBuiltinOAu
 	fmt.Println("╭──────────────────────────────────────────────────────────────╮")
 	fmt.Println("│  TESSERA · Unified Multi-Account Google Drive Gateway        │")
 	fmt.Println("╰──────────────────────────────────────────────────────────────╯")
+	fmt.Printf("  Version    : %s\n", buildVersion)
 	fmt.Printf("  Data vault : %s\n", dataDir)
 	fmt.Printf("  Local URL  : http://localhost:%s\n", port)
 	if hasBuiltinOAuth {

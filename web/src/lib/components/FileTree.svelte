@@ -1,18 +1,27 @@
 <script lang="ts">
+  import { onMount } from 'svelte'
   import { apiRequest, canPreviewInline, driveUrlForFile, driveUrlForFolder, formatBytes } from '../api'
   import { isPlainLeftClick } from '../router'
-  import type { DriveAccount, FileItem, FolderItem } from '../types'
+  import type {
+    DriveAccount,
+    FileItem,
+    FileSearchHit,
+    FolderAccount,
+    FolderItem,
+    FolderSearchHit,
+    SearchResponse,
+    TreeLevelResponse,
+  } from '../types'
 
   let {
-    files,
-    folders,
     accounts,
     selectedAccountId,
     rootFolderId,
     viewSection,
     searchQuery,
     expandedIds,
-    loading,
+    refreshVersion,
+    anySyncing = false,
     onToggleFolder,
     onFocusFolder,
     onSelectFile,
@@ -20,16 +29,16 @@
     onRefresh,
     onOpenConnectDrive,
     onNotifyCopied,
+    onTotalsChange,
   }: {
-    files: FileItem[]
-    folders: FolderItem[]
     accounts: DriveAccount[]
     selectedAccountId: string
     rootFolderId: string
     viewSection: 'files' | 'trash'
     searchQuery: string
     expandedIds: Set<string>
-    loading: boolean
+    refreshVersion: number
+    anySyncing?: boolean
     onToggleFolder: (id: string) => void
     onFocusFolder: (id: string) => void
     onSelectFile: (file: FileItem) => void
@@ -37,6 +46,7 @@
     onRefresh: () => Promise<void>
     onOpenConnectDrive: () => void
     onNotifyCopied?: () => void
+    onTotalsChange?: (totals: { activeFiles: number; folderCount: number }) => void
   } = $props()
 
   type SortField = 'name' | 'account' | 'size' | 'date'
@@ -47,6 +57,228 @@
   let newFolderName = $state('')
   let actionErr = $state('')
   let copiedKey = $state('')
+
+  // Tree level cache keyed by parentFolderId ("" for root, "__trash__" for trash)
+  let levels = $state<Record<string, TreeLevelResponse>>({})
+  let loadingLevels = $state<Record<string, boolean>>({})
+  let initialTreeLoading = $state(true)
+
+  // fzf search state
+  let searchRes = $state<SearchResponse | null>(null)
+  let searchLoading = $state(false)
+  let loadingMoreSearch = $state(false)
+  let activeHitIdx = $state(0)
+
+  // Virtualized scroll viewport state
+  let treeBodyEl = $state<HTMLDivElement | null>(null)
+  let scrollTop = $state(0)
+  let viewportHeight = $state(720)
+  let isMobileViewport = $state(false)
+
+  const DESKTOP_ROW_H = 40
+  const MOBILE_ROW_H = 60
+  const OVERSCAN_ROWS = 14
+
+  let rowHeight = $derived(isMobileViewport ? MOBILE_ROW_H : DESKTOP_ROW_H)
+  let trimmedQuery = $derived(searchQuery.trim())
+  let isSearching = $derived(trimmedQuery.length > 0)
+
+  onMount(() => {
+    const mq = window.matchMedia('(max-width: 720px)')
+    isMobileViewport = mq.matches
+    const onMq = (ev: MediaQueryListEvent) => {
+      isMobileViewport = ev.matches
+    }
+    mq.addEventListener('change', onMq)
+    return () => mq.removeEventListener('change', onMq)
+  })
+
+  function levelKeyFor(parentId: string, section: 'files' | 'trash'): string {
+    return section === 'trash' ? '__trash__' : parentId
+  }
+
+  async function fetchLevel(
+    parentId: string,
+    section: 'files' | 'trash',
+    accId: string,
+    sBy: SortField,
+    sAsc: boolean,
+    offset = 0,
+    append = false,
+    signal?: AbortSignal
+  ) {
+    const key = levelKeyFor(parentId, section)
+    loadingLevels = { ...loadingLevels, [key]: true }
+    try {
+      const params = new URLSearchParams()
+      if (section === 'trash') {
+        params.set('trashed', '1')
+      } else if (parentId) {
+        params.set('parentId', parentId)
+      }
+      if (accId) params.set('accountId', accId)
+      params.set('sortBy', sBy)
+      params.set('sortDir', sAsc ? 'asc' : 'desc')
+      params.set('offset', String(offset))
+      params.set('limit', '200')
+
+      const res = await apiRequest<TreeLevelResponse>(`/api/tree?${params.toString()}`, { signal })
+      if (signal?.aborted) return
+
+      if (append && levels[key]) {
+        const prev = levels[key]
+        levels = {
+          ...levels,
+          [key]: {
+            ...res,
+            folders: prev.folders,
+            files: [...prev.files, ...res.files],
+          },
+        }
+      } else {
+        levels = { ...levels, [key]: res }
+      }
+      onTotalsChange?.({
+        activeFiles: res.totalActiveFiles,
+        folderCount: res.totalFolderCount,
+      })
+    } catch (err: any) {
+      if (err?.name === 'AbortError') return
+      actionErr = err.message || 'Failed to load files'
+    } finally {
+      if (!signal?.aborted) {
+        const next = { ...loadingLevels }
+        delete next[key]
+        loadingLevels = next
+        initialTreeLoading = false
+      }
+    }
+  }
+
+  // Reload active tree levels when filters/sort/refreshVersion change (while not searching)
+  $effect(() => {
+    const q = trimmedQuery
+    const section = viewSection
+    const accId = selectedAccountId
+    const rootId = rootFolderId
+    const sBy = sortBy
+    const sAsc = sortAsc
+    const _ver = refreshVersion
+
+    if (q.length > 0) return
+
+    const ctrl = new AbortController()
+    const startParent = section === 'files' ? rootId : ''
+    void fetchLevel(startParent, section, accId, sBy, sAsc, 0, false, ctrl.signal)
+
+    if (section === 'files' && expandedIds.size > 0) {
+      let refreshed = 0
+      for (const fid of expandedIds) {
+        if (fid === startParent) continue
+        if (refreshed >= 25) break
+        refreshed++
+        void fetchLevel(fid, 'files', accId, sBy, sAsc, 0, false, ctrl.signal)
+      }
+    }
+
+    return () => ctrl.abort()
+  })
+
+  // Lazily fetch newly expanded folders on demand
+  $effect(() => {
+    if (isSearching || viewSection !== 'files') return
+    const accId = selectedAccountId
+    const sBy = sortBy
+    const sAsc = sortAsc
+    for (const fid of expandedIds) {
+      if (!levels[fid] && !loadingLevels[fid]) {
+        void fetchLevel(fid, 'files', accId, sBy, sAsc, 0, false)
+      }
+    }
+  })
+
+  // Debounced, abortable multi-core fzf search
+  $effect(() => {
+    const q = trimmedQuery
+    const accId = selectedAccountId
+    const rootId = rootFolderId
+    const section = viewSection
+    const _ver = refreshVersion
+
+    if (!q) {
+      searchRes = null
+      searchLoading = false
+      activeHitIdx = 0
+      return
+    }
+
+    const ctrl = new AbortController()
+    searchLoading = true
+
+    const timer = setTimeout(async () => {
+      try {
+        const params = new URLSearchParams()
+        params.set('q', q)
+        if (accId) params.set('accountId', accId)
+        if (section === 'trash') {
+          params.set('trashed', '1')
+        } else if (rootId) {
+          params.set('folderId', rootId)
+        }
+        params.set('limit', '200')
+
+        const res = await apiRequest<SearchResponse>(`/api/search?${params.toString()}`, {
+          signal: ctrl.signal,
+        })
+        if (ctrl.signal.aborted) return
+        searchRes = res
+        activeHitIdx = 0
+        if (treeBodyEl) treeBodyEl.scrollTop = 0
+      } catch (err: any) {
+        if (err?.name === 'AbortError') return
+        actionErr = err.message || 'Search failed'
+      } finally {
+        if (!ctrl.signal.aborted) {
+          searchLoading = false
+        }
+      }
+    }, 35)
+
+    return () => {
+      clearTimeout(timer)
+      ctrl.abort()
+    }
+  })
+
+  async function loadMoreSearch() {
+    if (!searchRes || !searchRes.hasMoreFiles || loadingMoreSearch) return
+    loadingMoreSearch = true
+    try {
+      const params = new URLSearchParams()
+      params.set('q', trimmedQuery)
+      if (selectedAccountId) params.set('accountId', selectedAccountId)
+      if (viewSection === 'trash') {
+        params.set('trashed', '1')
+      } else if (rootFolderId) {
+        params.set('folderId', rootFolderId)
+      }
+      params.set('offset', String(searchRes.nextOffset))
+      params.set('limit', '200')
+
+      const more = await apiRequest<SearchResponse>(`/api/search?${params.toString()}`)
+      if (searchRes && more.query === searchRes.query) {
+        searchRes = {
+          ...more,
+          folders: searchRes.folders,
+          files: [...searchRes.files, ...more.files],
+        }
+      }
+    } catch (err: any) {
+      actionErr = err.message || 'Could not load more matches'
+    } finally {
+      loadingMoreSearch = false
+    }
+  }
 
   function toggleSort(field: SortField) {
     if (sortBy === field) {
@@ -86,242 +318,186 @@
     }
   }
 
-  interface FolderStats {
-    totalFiles: number
-    totalBytes: number
-    folderAccounts: DriveAccount[]
-    fullPath: string
-    matchesSearch: boolean
+  interface TextSegment {
+    text: string
+    hit: boolean
+  }
+
+  function splitHighlighted(text: string, positions?: number[]): TextSegment[] {
+    if (!text) return []
+    if (!positions || positions.length === 0) return [{ text, hit: false }]
+    const hitSet = new Set(positions)
+    const out: TextSegment[] = []
+    let buf = ''
+    let currHit = hitSet.has(0)
+    for (let i = 0; i < text.length; i++) {
+      const h = hitSet.has(i)
+      if (h !== currHit && buf) {
+        out.push({ text: buf, hit: currHit })
+        buf = ''
+      }
+      currHit = h
+      buf += text[i]
+    }
+    if (buf) out.push({ text: buf, hit: currHit })
+    return out
+  }
+
+  function resolveFolderAccounts(fo: FolderItem): FolderAccount[] {
+    if (fo.accounts && fo.accounts.length > 0) return fo.accounts
+    if (!fo.accountIds || fo.accountIds.length === 0) return []
+    const out: FolderAccount[] = []
+    for (const aid of fo.accountIds) {
+      const found = accounts.find((a) => a.id === aid)
+      if (found) {
+        out.push({ id: found.id, email: found.email, alias: found.alias, color: found.color })
+      }
+    }
+    return out
   }
 
   interface TreeRow {
     key: string
-    kind: 'folder' | 'file'
+    kind: 'folder' | 'file' | 'loading' | 'load-more' | 'search-more'
     depth: number
     folder?: FolderItem
-    stats?: FolderStats
+    folderAccounts?: FolderAccount[]
+    folderTotalFiles?: number
+    folderTotalBytes?: number
+    folderPath?: string
     expanded?: boolean
     file?: FileItem
+    namePositions?: number[]
+    pathPositions?: number[]
+    parentId?: string
+    shownCount?: number
+    totalCount?: number
+    nextOffset?: number
+    hitIndex?: number
   }
 
-  let searchTokens = $derived(
-    searchQuery
-      .trim()
-      .toLowerCase()
-      .split(/\s+/)
-      .filter(Boolean)
-  )
+  let viewModel = $derived.by(() => {
+    if (isSearching) {
+      const rows: TreeRow[] = []
+      if (!searchRes) {
+        return { rows, breadcrumbs: [] as FolderItem[], hitRows: [] as TreeRow[] }
+      }
 
-  let isSearching = $derived(searchTokens.length > 0)
+      let hitCounter = 0
+      for (const fh of searchRes.folders) {
+        const fo = fh.folder
+        const parentSlash = fh.fullPath.lastIndexOf('/')
+        const parentDir = parentSlash > 0 ? fh.fullPath.slice(0, parentSlash) : ''
+        const row: TreeRow = {
+          key: `sfolder:${fo.id}`,
+          kind: 'folder',
+          depth: 0,
+          folder: fo,
+          folderAccounts: resolveFolderAccounts(fo),
+          folderTotalFiles: fo.totalFiles ?? fo.fileCount ?? 0,
+          folderTotalBytes: fo.totalBytes ?? 0,
+          folderPath: parentDir,
+          expanded: false,
+          namePositions: fh.namePositions,
+          hitIndex: hitCounter++,
+        }
+        rows.push(row)
+      }
 
-  function matchesAllTokens(haystack: string, tokens: string[]): boolean {
-    const lower = haystack.toLowerCase()
-    for (const t of tokens) {
-      if (!lower.includes(t)) return false
+      const fileHits: FileSearchHit[] = [...searchRes.files]
+      for (const h of fileHits) {
+        const row: TreeRow = {
+          key: `sfile:${h.file.id}`,
+          kind: 'file',
+          depth: 0,
+          file: h.file,
+          folderPath: h.folderPath,
+          namePositions: h.namePositions,
+          pathPositions: h.pathPositions,
+          hitIndex: hitCounter++,
+        }
+        rows.push(row)
+      }
+
+      const hitRows = rows.filter((r) => r.hitIndex !== undefined)
+      if (searchRes.hasMoreFiles) {
+        rows.push({
+          key: `search-more:${searchRes.nextOffset}`,
+          kind: 'search-more',
+          depth: 0,
+          shownCount: searchRes.files.length,
+          totalCount: searchRes.totalFileMatches,
+          nextOffset: searchRes.nextOffset,
+        })
+      }
+
+      const rootLvl = levels[rootFolderId || '']
+      return {
+        rows,
+        breadcrumbs: rootLvl?.breadcrumbs || [],
+        hitRows,
+      }
     }
-    return true
-  }
 
-  function compareFiles(a: FileItem, b: FileItem): number {
-    let cmp = 0
-    if (sortBy === 'name') {
-      cmp = a.name.localeCompare(b.name, undefined, { sensitivity: 'base', numeric: true })
-    } else if (sortBy === 'account') {
-      cmp = a.accountEmail.localeCompare(b.accountEmail) || a.name.localeCompare(b.name)
-    } else if (sortBy === 'size') {
-      cmp = a.sizeBytes - b.sizeBytes
-    } else {
-      cmp = a.createdAt.localeCompare(b.createdAt)
-    }
-    return sortAsc ? cmp : -cmp
-  }
-
-  let treeData = $derived.by(() => {
-    const accountFilteredFiles = selectedAccountId
-      ? files.filter((f) => f.accountId === selectedAccountId)
-      : files
-
+    // --- Tree Browse Mode ---
     if (viewSection === 'trash') {
-      const matchedTrash = isSearching
-        ? accountFilteredFiles.filter((f) =>
-            matchesAllTokens(`${f.name} ${f.accountEmail} ${f.accountAlias}`, searchTokens)
-          )
-        : [...accountFilteredFiles]
-      matchedTrash.sort(compareFiles)
-      const rows: TreeRow[] = matchedTrash.map((f) => ({
-        key: `file:${f.id}`,
-        kind: 'file',
-        depth: 0,
-        file: f,
-      }))
-      return { rows, breadcrumbs: [] as FolderItem[] }
-    }
-
-    const folderById = new Map<string, FolderItem>()
-    const childFolders = new Map<string, FolderItem[]>()
-    for (const fo of folders) {
-      folderById.set(fo.id, fo)
-      const pid = fo.parentId || ''
-      const arr = childFolders.get(pid)
-      if (arr) arr.push(fo)
-      else childFolders.set(pid, [fo])
-    }
-
-    const pathCache = new Map<string, string>()
-    function getFullPath(fid: string): string {
-      if (!fid) return ''
-      if (pathCache.has(fid)) return pathCache.get(fid)!
-      const seen = new Set<string>()
-      const parts: string[] = []
-      let curr: string | null = fid
-      while (curr && !seen.has(curr)) {
-        seen.add(curr)
-        const fo = folderById.get(curr)
-        if (!fo) break
-        parts.unshift(fo.name)
-        curr = fo.parentId
-      }
-      const res = parts.join('/')
-      pathCache.set(fid, res)
-      return res
-    }
-
-    const breadcrumbs: FolderItem[] = []
-    if (rootFolderId && folderById.has(rootFolderId)) {
-      let curr: string | null = rootFolderId
-      const seen = new Set<string>()
-      while (curr && !seen.has(curr)) {
-        seen.add(curr)
-        const fo = folderById.get(curr)
-        if (!fo) break
-        breadcrumbs.unshift(fo)
-        curr = fo.parentId
-      }
-    }
-
-    const filesByFolder = new Map<string, FileItem[]>()
-    for (const f of accountFilteredFiles) {
-      const fid = f.folderId && folderById.has(f.folderId) ? f.folderId : ''
-      const fPath = getFullPath(fid)
-      if (
-        isSearching &&
-        !matchesAllTokens(`${fPath}/${f.name} ${f.accountEmail} ${f.accountAlias}`, searchTokens)
-      ) {
-        continue
-      }
-      const arr = filesByFolder.get(fid)
-      if (arr) arr.push(f)
-      else filesByFolder.set(fid, [f])
-    }
-    for (const arr of filesByFolder.values()) {
-      arr.sort(compareFiles)
-    }
-
-    const accountById = new Map<string, DriveAccount>()
-    for (const acc of accounts) accountById.set(acc.id, acc)
-
-    const statsByFolder = new Map<string, FolderStats>()
-    const visitedStats = new Set<string>()
-
-    function computeStats(fid: string): FolderStats {
-      if (statsByFolder.has(fid)) return statsByFolder.get(fid)!
-      if (visitedStats.has(fid)) {
-        return { totalFiles: 0, totalBytes: 0, folderAccounts: [], fullPath: '', matchesSearch: false }
-      }
-      visitedStats.add(fid)
-
-      const fo = folderById.get(fid)
-      const fullPath = getFullPath(fid)
-      const directFiles = filesByFolder.get(fid) || []
-      let totalFiles = directFiles.length
-      let totalBytes = 0
-      const accIdSet = new Set<string>()
-
-      for (const f of directFiles) {
-        totalBytes += f.sizeBytes
-        accIdSet.add(f.accountId)
-      }
-      if (fo?.accountIds) {
-        for (const aid of fo.accountIds) {
-          if (!selectedAccountId || aid === selectedAccountId) {
-            accIdSet.add(aid)
-          }
+      const trLvl = levels['__trash__']
+      const rows: TreeRow[] = []
+      if (trLvl) {
+        for (const f of trLvl.files) {
+          rows.push({
+            key: `file:${f.id}`,
+            kind: 'file',
+            depth: 0,
+            file: f,
+          })
+        }
+        if (trLvl.hasMoreFiles) {
+          rows.push({
+            key: `more:__trash__:${trLvl.nextOffset}`,
+            kind: 'load-more',
+            depth: 0,
+            parentId: '',
+            shownCount: trLvl.files.length,
+            totalCount: trLvl.totalDirectFiles,
+            nextOffset: trLvl.nextOffset,
+          })
         }
       }
-
-      let childMatched = false
-      for (const sub of childFolders.get(fid) || []) {
-        const subStats = computeStats(sub.id)
-        totalFiles += subStats.totalFiles
-        totalBytes += subStats.totalBytes
-        for (const a of subStats.folderAccounts) accIdSet.add(a.id)
-        if (subStats.matchesSearch) childMatched = true
-      }
-
-      const folderAccounts = accounts.filter((a) => accIdSet.has(a.id))
-      for (const aid of accIdSet) {
-        if (!folderAccounts.some((a) => a.id === aid) && accountById.has(aid)) {
-          folderAccounts.push(accountById.get(aid)!)
-        }
-      }
-
-      const accSearchText = folderAccounts.map((a) => `${a.email} ${a.alias}`).join(' ')
-      const selfNameMatched = isSearching && matchesAllTokens(`${fullPath} ${accSearchText}`, searchTokens)
-      const hasRelevantContent = isSearching
-        ? totalFiles > 0 || selfNameMatched || childMatched
-        : selectedAccountId
-          ? totalFiles > 0 || accIdSet.has(selectedAccountId)
-          : true
-
-      const st: FolderStats = {
-        totalFiles,
-        totalBytes,
-        folderAccounts,
-        fullPath,
-        matchesSearch: hasRelevantContent,
-      }
-      statsByFolder.set(fid, st)
-      return st
+      return { rows, breadcrumbs: [] as FolderItem[], hitRows: [] as TreeRow[] }
     }
 
-    for (const fo of folders) computeStats(fo.id)
-
+    const startKey = rootFolderId || ''
+    const rootLevel = levels[startKey]
+    const breadcrumbs = rootLevel?.breadcrumbs || []
     const rows: TreeRow[] = []
     const walkGuard = new Set<string>()
 
     function emitLevel(parentId: string, depth: number) {
-      const subFolders = [...(childFolders.get(parentId) || [])]
-      subFolders.sort((a, b) => {
-        const sa = statsByFolder.get(a.id)
-        const sb = statsByFolder.get(b.id)
-        let cmp = 0
-        if (sortBy === 'account') {
-          const ea = sa?.folderAccounts[0]?.email || ''
-          const eb = sb?.folderAccounts[0]?.email || ''
-          cmp = ea.localeCompare(eb) || a.name.localeCompare(b.name, undefined, { sensitivity: 'base', numeric: true })
-        } else if (sortBy === 'size') {
-          cmp = (sa?.totalBytes || 0) - (sb?.totalBytes || 0)
-        } else if (sortBy === 'date') {
-          cmp = a.updatedAt.localeCompare(b.updatedAt)
-        } else {
-          cmp = a.name.localeCompare(b.name, undefined, { sensitivity: 'base', numeric: true })
+      const lvl = levels[parentId]
+      if (!lvl) {
+        if (loadingLevels[parentId] && depth > 0) {
+          rows.push({
+            key: `loading:${parentId}`,
+            kind: 'loading',
+            depth,
+          })
         }
-        return sortAsc ? cmp : -cmp
-      })
+        return
+      }
 
-      for (const fo of subFolders) {
+      for (const fo of lvl.folders) {
         if (walkGuard.has(fo.id)) continue
         walkGuard.add(fo.id)
-        const st = statsByFolder.get(fo.id)!
-        if (!st.matchesSearch) continue
-
-        const isOpen = isSearching || expandedIds.has(fo.id)
+        const isOpen = expandedIds.has(fo.id)
         rows.push({
           key: `folder:${fo.id}`,
           kind: 'folder',
           depth,
           folder: fo,
-          stats: st,
+          folderAccounts: resolveFolderAccounts(fo),
+          folderTotalFiles: fo.totalFiles ?? fo.fileCount ?? 0,
+          folderTotalBytes: fo.totalBytes ?? 0,
           expanded: isOpen,
         })
         if (isOpen) {
@@ -329,8 +505,7 @@
         }
       }
 
-      const levelFiles = filesByFolder.get(parentId) || []
-      for (const f of levelFiles) {
+      for (const f of lvl.files) {
         rows.push({
           key: `file:${f.id}`,
           kind: 'file',
@@ -338,13 +513,86 @@
           file: f,
         })
       }
+
+      if (lvl.hasMoreFiles) {
+        rows.push({
+          key: `more:${parentId}:${lvl.nextOffset}`,
+          kind: 'load-more',
+          depth,
+          parentId,
+          shownCount: lvl.files.length,
+          totalCount: lvl.totalDirectFiles,
+          nextOffset: lvl.nextOffset,
+        })
+      }
     }
 
-    const startRoot = rootFolderId && folderById.has(rootFolderId) ? rootFolderId : ''
-    emitLevel(startRoot, 0)
-
-    return { rows, breadcrumbs }
+    emitLevel(startKey, 0)
+    return { rows, breadcrumbs, hitRows: [] as TreeRow[] }
   })
+
+  // Virtualized window slice calculation
+  let virtualWindow = $derived.by(() => {
+    const total = viewModel.rows.length
+    if (total === 0) {
+      return { rows: [] as TreeRow[], topPad: 0, bottomPad: 0 }
+    }
+    const rh = rowHeight
+    const startIdx = Math.max(0, Math.floor(scrollTop / rh) - OVERSCAN_ROWS)
+    const visibleCount = Math.ceil(Math.max(viewportHeight, 400) / rh) + OVERSCAN_ROWS * 2
+    const endIdx = Math.min(total, startIdx + visibleCount)
+    return {
+      rows: viewModel.rows.slice(startIdx, endIdx),
+      topPad: startIdx * rh,
+      bottomPad: Math.max(0, (total - endIdx) * rh),
+    }
+  })
+
+  // Exported keyboard handler so the search input in App.svelte can navigate fzf results with Up/Down/Enter
+  export function handleSearchKeyDown(e: KeyboardEvent): boolean {
+    if (!isSearching || viewModel.hitRows.length === 0) return false
+    if (e.key === 'ArrowDown') {
+      e.preventDefault()
+      activeHitIdx = Math.min(viewModel.hitRows.length - 1, activeHitIdx + 1)
+      scrollHitIntoView(activeHitIdx)
+      return true
+    }
+    if (e.key === 'ArrowUp') {
+      e.preventDefault()
+      activeHitIdx = Math.max(0, activeHitIdx - 1)
+      scrollHitIntoView(activeHitIdx)
+      return true
+    }
+    if (e.key === 'Enter') {
+      const target = viewModel.hitRows[activeHitIdx]
+      if (!target) return false
+      e.preventDefault()
+      if (target.kind === 'folder' && target.folder) {
+        onFocusFolder(target.folder.id)
+      } else if (target.kind === 'file' && target.file) {
+        if (canPreviewInline(target.file)) {
+          onSelectFile(target.file)
+        } else {
+          const url = driveUrlForFile(target.file)
+          if (url) window.open(url, '_blank', 'noopener,noreferrer')
+        }
+      }
+      return true
+    }
+    return false
+  }
+
+  function scrollHitIntoView(hitIdx: number) {
+    if (!treeBodyEl) return
+    const rh = rowHeight
+    const rowTop = hitIdx * rh
+    const rowBottom = rowTop + rh
+    if (rowTop < treeBodyEl.scrollTop) {
+      treeBodyEl.scrollTop = rowTop
+    } else if (rowBottom > treeBodyEl.scrollTop + viewportHeight) {
+      treeBodyEl.scrollTop = rowBottom - viewportHeight
+    }
+  }
 
   async function submitNewFolder(e: Event) {
     e.preventDefault()
@@ -410,12 +658,16 @@
     </div>
   {/if}
 
-  {#if rootFolderId && treeData.breadcrumbs.length > 0 && viewSection === 'files'}
+  {#if rootFolderId && viewModel.breadcrumbs.length > 0 && viewSection === 'files'}
     <div class="scope-bar">
       <button class="path-link" onclick={() => onFocusFolder('')}>All Files</button>
-      {#each treeData.breadcrumbs as bc (bc.id)}
+      {#each viewModel.breadcrumbs as bc (bc.id)}
         <span class="sep">/</span>
-        <button class="path-link" class:active={bc.id === rootFolderId} onclick={() => onFocusFolder(bc.id)}>
+        <button
+          class="path-link"
+          class:active={bc.id === rootFolderId}
+          onclick={() => onFocusFolder(bc.id)}
+        >
           {bc.name}
         </button>
       {/each}
@@ -441,13 +693,17 @@
     </form>
   {/if}
 
-  <!-- Desktop Column Header (hidden on small phone screens where 2-line cards show) -->
+  <!-- Desktop Column Header -->
   <div class="tree-head">
     <div class="col-name">
-      <button class="sort-btn" onclick={() => toggleSort('name')}>
-        Name {sortBy === 'name' ? (sortAsc ? '↑' : '↓') : ''}
-      </button>
-      {#if viewSection === 'files'}
+      {#if isSearching}
+        <span class="fzf-col-label">Best Match (fzf)</span>
+      {:else}
+        <button class="sort-btn" onclick={() => toggleSort('name')}>
+          Name {sortBy === 'name' ? (sortAsc ? '↑' : '↓') : ''}
+        </button>
+      {/if}
+      {#if viewSection === 'files' && !isSearching}
         <button
           class="new-folder-pill"
           onclick={() => (creatingUnderParent = rootFolderId || null)}
@@ -456,21 +712,47 @@
         </button>
       {/if}
     </div>
-    <button class="col-acc sort-btn" onclick={() => toggleSort('account')}>
-      Google Account {sortBy === 'account' ? (sortAsc ? '↑' : '↓') : ''}
+    <button class="col-acc sort-btn" onclick={() => toggleSort('account')} disabled={isSearching}>
+      Google Account {!isSearching && sortBy === 'account' ? (sortAsc ? '↑' : '↓') : ''}
     </button>
-    <button class="col-size sort-btn right" onclick={() => toggleSort('size')}>
-      Size {sortBy === 'size' ? (sortAsc ? '↑' : '↓') : ''}
+    <button class="col-size sort-btn right" onclick={() => toggleSort('size')} disabled={isSearching}>
+      Size {!isSearching && sortBy === 'size' ? (sortAsc ? '↑' : '↓') : ''}
     </button>
-    <button class="col-date sort-btn right" onclick={() => toggleSort('date')}>
-      Date {sortBy === 'date' ? (sortAsc ? '↑' : '↓') : ''}
+    <button class="col-date sort-btn right" onclick={() => toggleSort('date')} disabled={isSearching}>
+      Date {!isSearching && sortBy === 'date' ? (sortAsc ? '↑' : '↓') : ''}
     </button>
     <div class="col-act right">Links</div>
   </div>
 
-  <!-- Tree Body -->
-  <div class="tree-body">
-    {#if loading && files.length === 0 && folders.length === 0}
+  {#if isSearching && searchRes}
+    <div class="fzf-meta-strip">
+      <div class="fzf-counts">
+        <strong>{searchRes.totalFileMatches.toLocaleString()}</strong>
+        {searchRes.totalFileMatches === 1 ? 'file' : 'files'}
+        {#if searchRes.totalFolderHits > 0}
+          <span>· <strong>{searchRes.totalFolderHits.toLocaleString()}</strong> {searchRes.totalFolderHits === 1 ? 'folder' : 'folders'}</span>
+        {/if}
+        <span class="mono fzf-ms">· {searchRes.tookMs.toFixed(1)} ms</span>
+        {#if searchLoading}
+          <span class="fzf-updating">updating…</span>
+        {/if}
+      </div>
+      <div class="fzf-syntax-hint mono desktop-only-inline">
+        fzf: 'exact · ^prefix · .pdf$ · !exclude · a | b
+      </div>
+    </div>
+  {/if}
+
+  <!-- Virtualized Tree Body -->
+  <div
+    class="tree-body"
+    bind:this={treeBodyEl}
+    bind:clientHeight={viewportHeight}
+    onscroll={(e) => {
+      scrollTop = (e.currentTarget as HTMLDivElement).scrollTop
+    }}
+  >
+    {#if initialTreeLoading && !isSearching && Object.keys(levels).length === 0}
       <div class="tree-empty">Loading your files…</div>
     {:else if accounts.length === 0}
       <div class="tree-empty">
@@ -478,217 +760,299 @@
         <p>Connect your Google Drive accounts to see all your files and folders in one place.</p>
         <button class="btn btn-primary" onclick={onOpenConnectDrive}>+ Add Google Account</button>
       </div>
-    {:else if treeData.rows.length === 0}
+    {:else if isSearching && searchLoading && !searchRes}
+      <div class="tree-empty">Searching…</div>
+    {:else if viewModel.rows.length === 0}
       <div class="tree-empty">
         {#if isSearching}
-          No files or folders found for "{searchQuery}".
+          No files or folders matched "{searchQuery}".
         {:else if viewSection === 'trash'}
           Trash is empty.
+        {:else if anySyncing}
+          Syncing your Google Drive folders and files right now—they will appear here automatically in a moment…
         {:else}
           No files found yet. Tap <strong>Refresh</strong> to load files from Google Drive, or <strong>Upload</strong> to add a file.
         {/if}
       </div>
     {:else}
-      {#each treeData.rows as row (row.key)}
-        {#if row.kind === 'folder' && row.folder && row.stats}
-          {@const fo = row.folder}
-          {@const st = row.stats}
-          {@const folderLink = driveUrlForFolder(fo)}
-          <div class="tree-row folder-row" style="--depth: {row.depth};">
-            <button
-              class="row-main"
-              onclick={() => onToggleFolder(fo.id)}
-              aria-expanded={row.expanded}
-            >
-              <span class="chevron">{row.expanded ? '▾' : '▸'}</span>
-              <svg class="ico folder-ico" viewBox="0 0 16 16" aria-hidden="true">
-                <path
-                  fill="currentColor"
-                  d="M1.75 2.5A1.25 1.25 0 0 0 .5 3.75v8.5c0 .69.56 1.25 1.25 1.25h12.5c.69 0 1.25-.56 1.25-1.25v-7c0-.69-.56-1.25-1.25-1.25H7.62L6.15 2.78A.75.75 0 0 0 5.6 2.5H1.75Z"
-                />
-              </svg>
-              <div class="text-stack">
-                <div class="primary-line">
-                  <span class="folder-name">{fo.name}</span>
-                  <span class="folder-count">{st.totalFiles}</span>
-                </div>
-                <!-- Mobile subtitle: Account + Size -->
-                <div class="mobile-sub">
-                  {#if st.folderAccounts.length > 0}
-                    <span class="sub-acc">
-                      <i class="acc-dot" style="background: {st.folderAccounts[0].color};"></i>
-                      <span>
-                        {st.folderAccounts[0].email}{st.folderAccounts.length > 1 ? ` +${st.folderAccounts.length - 1}` : ''}
-                      </span>
-                    </span>
-                  {/if}
-                  {#if st.totalBytes > 0}
-                    <span>· {formatBytes(st.totalBytes)}</span>
-                  {/if}
-                </div>
+      <div
+        class="virtual-spacer"
+        style="padding-top: {virtualWindow.topPad}px; padding-bottom: {virtualWindow.bottomPad}px;"
+      >
+        {#each virtualWindow.rows as row (row.key)}
+          {#if row.kind === 'loading'}
+            <div class="tree-row aux-row" style="--depth: {row.depth};">
+              <div class="row-main muted">
+                <span class="chevron-spacer"></span>
+                <span>Loading folder…</span>
               </div>
-            </button>
-
-            <!-- Desktop Account Column -->
-            <div
-              class="col-acc desktop-only"
-              title={st.folderAccounts.map((a) => `${a.alias} (${a.email})`).join(', ')}
-            >
-              {#if st.folderAccounts.length === 1}
-                <i class="acc-dot" style="background: {st.folderAccounts[0].color};"></i>
-                <span class="acc-text">{st.folderAccounts[0].email}</span>
-              {:else if st.folderAccounts.length > 1}
-                <span class="multi-acc">
-                  {#each st.folderAccounts as acc, idx (acc.id)}
-                    <span class="multi-acc-item">
-                      <i class="acc-dot" style="background: {acc.color};"></i>
-                      <span>{acc.email}{idx < st.folderAccounts.length - 1 ? ',' : ''}</span>
-                    </span>
-                  {/each}
-                </span>
-              {:else}
-                <span class="muted">—</span>
-              {/if}
             </div>
 
-            <div class="col-size mono right muted desktop-only">
-              {st.totalBytes > 0 ? formatBytes(st.totalBytes) : '—'}
-            </div>
-            <div class="col-date right muted desktop-only">{friendlyDate(fo.updatedAt)}</div>
-
-            <!-- Always-visible touch-friendly actions -->
-            <div class="col-act">
-              {#if folderLink}
-                <button
-                  class="act-btn"
-                  class:copied={copiedKey === `folder:${fo.id}`}
-                  onclick={(e) => copyLink(e, `folder:${fo.id}`, folderLink)}
-                  title="Copy Google Drive folder link"
-                  aria-label="Copy folder link"
-                >
-                  {copiedKey === `folder:${fo.id}` ? '✓' : 'Copy'}
-                </button>
-                <a
-                  class="act-btn icon-only desktop-only-inline"
-                  href={folderLink}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  title="Open folder in Google Drive"
-                  aria-label="Open folder in Google Drive"
-                >
-                  ↗
-                </a>
-              {/if}
+          {:else if row.kind === 'load-more'}
+            <div class="tree-row aux-row" style="--depth: {row.depth};">
               <button
-                class="act-btn icon-only"
-                onclick={() => onUploadToFolder(fo.id)}
-                title="Upload file into {fo.name}"
-                aria-label="Upload into {fo.name}"
+                class="load-more-btn"
+                style="margin-left: calc(var(--depth, 0) * 18px);"
+                onclick={() =>
+                  fetchLevel(
+                    row.parentId || '',
+                    viewSection,
+                    selectedAccountId,
+                    sortBy,
+                    sortAsc,
+                    row.nextOffset || 0,
+                    true
+                  )}
               >
-                ↑
+                Show more files ({(row.shownCount || 0).toLocaleString()} of {(row.totalCount || 0).toLocaleString()} shown)
               </button>
             </div>
-          </div>
 
-        {:else if row.file}
-          {@const f = row.file}
-          {@const driveLink = driveUrlForFile(f)}
-          {@const inlineOk = canPreviewInline(f)}
-          <div class="tree-row file-row" style="--depth: {row.depth};">
-            <a
-              class="row-main file-main"
-              href={inlineOk ? `?preview=${encodeURIComponent(f.id)}` : driveLink}
-              target={inlineOk ? undefined : '_blank'}
-              rel={inlineOk ? undefined : 'noopener noreferrer'}
-              onclick={(e) => {
-                if (inlineOk && isPlainLeftClick(e)) {
-                  e.preventDefault()
-                  onSelectFile(f)
-                }
-              }}
-            >
-              <span class="chevron-spacer"></span>
-              <svg class="ico file-ico" viewBox="0 0 16 16" aria-hidden="true">
-                <path
-                  fill="currentColor"
-                  d="M3.5 1.5A1.5 1.5 0 0 0 2 3v10a1.5 1.5 0 0 0 1.5 1.5h9A1.5 1.5 0 0 0 14 13V5.62a1.5 1.5 0 0 0-.44-1.06L10.44 1.44A1.5 1.5 0 0 0 9.38 1H3.5Zm5.5 1.25V5.5h2.75L9 2.75Z"
-                />
-              </svg>
-              <div class="text-stack">
-                <div class="primary-line">
-                  <span class="file-name">{f.name}</span>
-                </div>
-                <!-- Mobile subtitle: Account + Size -->
-                <div class="mobile-sub">
-                  <span class="sub-acc">
-                    <i class="acc-dot" style="background: {f.accountColor};"></i>
-                    <span>{f.accountEmail}</span>
-                  </span>
-                  <span>· {formatBytes(f.sizeBytes)}</span>
-                </div>
-              </div>
-            </a>
-
-            <!-- Desktop Columns -->
-            <div class="col-acc desktop-only" title="{f.accountAlias} ({f.accountEmail})">
-              <i class="acc-dot" style="background: {f.accountColor};"></i>
-              <span class="acc-text">{f.accountEmail}</span>
+          {:else if row.kind === 'search-more'}
+            <div class="tree-row aux-row">
+              <button class="load-more-btn" onclick={loadMoreSearch} disabled={loadingMoreSearch}>
+                {loadingMoreSearch
+                  ? 'Loading more matches…'
+                  : `Show more matches (${(row.shownCount || 0).toLocaleString()} of ${(row.totalCount || 0).toLocaleString()} shown)`}
+              </button>
             </div>
 
-            <div class="col-size mono right desktop-only">{formatBytes(f.sizeBytes)}</div>
-            <div class="col-date right muted desktop-only">{friendlyDate(f.createdAt)}</div>
+          {:else if row.kind === 'folder' && row.folder}
+            {@const fo = row.folder}
+            {@const folderAccs = row.folderAccounts || []}
+            {@const totFiles = row.folderTotalFiles || 0}
+            {@const totBytes = row.folderTotalBytes || 0}
+            {@const folderLink = driveUrlForFolder(fo)}
+            <div
+              class="tree-row folder-row"
+              class:kbd-selected={isSearching && row.hitIndex === activeHitIdx}
+              style="--depth: {row.depth};"
+            >
+              <button
+                class="row-main"
+                onclick={() => {
+                  if (isSearching) {
+                    onFocusFolder(fo.id)
+                  } else {
+                    onToggleFolder(fo.id)
+                  }
+                }}
+                aria-expanded={isSearching ? undefined : row.expanded}
+              >
+                {#if !isSearching}
+                  <span class="chevron">{row.expanded ? '▾' : '▸'}</span>
+                {:else}
+                  <span class="chevron">↳</span>
+                {/if}
+                <svg class="ico folder-ico" viewBox="0 0 16 16" aria-hidden="true">
+                  <path
+                    fill="currentColor"
+                    d="M1.75 2.5A1.25 1.25 0 0 0 .5 3.75v8.5c0 .69.56 1.25 1.25 1.25h12.5c.69 0 1.25-.56 1.25-1.25v-7c0-.69-.56-1.25-1.25-1.25H7.62L6.15 2.78A.75.75 0 0 0 5.6 2.5H1.75Z"
+                  />
+                </svg>
+                <div class="text-stack">
+                  <div class="primary-line">
+                    {#if row.folderPath}
+                      <span class="path-prefix">{row.folderPath}/</span>
+                    {/if}
+                    <span class="folder-name">
+                      {#each splitHighlighted(fo.name, row.namePositions) as seg}
+                        {#if seg.hit}<mark class="fzf-hl">{seg.text}</mark>{:else}{seg.text}{/if}
+                      {/each}
+                    </span>
+                    <span class="folder-count">{totFiles.toLocaleString()}</span>
+                  </div>
+                  <!-- Mobile subtitle: Account + Size -->
+                  <div class="mobile-sub">
+                    {#if folderAccs.length > 0}
+                      <span class="sub-acc">
+                        <i class="acc-dot" style="background: {folderAccs[0].color};"></i>
+                        <span>
+                          {folderAccs[0].email}{folderAccs.length > 1 ? ` +${folderAccs.length - 1}` : ''}
+                        </span>
+                      </span>
+                    {/if}
+                    {#if totBytes > 0}
+                      <span>· {formatBytes(totBytes)}</span>
+                    {/if}
+                  </div>
+                </div>
+              </button>
 
-            <!-- Always-visible touch-friendly actions -->
-            <div class="col-act">
-              {#if !f.trashed}
-                {#if driveLink}
+              <!-- Desktop Account Column -->
+              <div
+                class="col-acc desktop-only"
+                title={folderAccs.map((a) => `${a.alias} (${a.email})`).join(', ')}
+              >
+                {#if folderAccs.length === 1}
+                  <i class="acc-dot" style="background: {folderAccs[0].color};"></i>
+                  <span class="acc-text">{folderAccs[0].email}</span>
+                {:else if folderAccs.length > 1}
+                  <span class="multi-acc">
+                    {#each folderAccs as acc, idx (acc.id)}
+                      <span class="multi-acc-item">
+                        <i class="acc-dot" style="background: {acc.color};"></i>
+                        <span>{acc.email}{idx < folderAccs.length - 1 ? ',' : ''}</span>
+                      </span>
+                    {/each}
+                  </span>
+                {:else}
+                  <span class="muted">—</span>
+                {/if}
+              </div>
+
+              <div class="col-size mono right muted desktop-only">
+                {totBytes > 0 ? formatBytes(totBytes) : '—'}
+              </div>
+              <div class="col-date right muted desktop-only">{friendlyDate(fo.updatedAt)}</div>
+
+              <div class="col-act">
+                {#if folderLink}
                   <button
                     class="act-btn"
-                    class:copied={copiedKey === `file:${f.id}`}
-                    onclick={(e) => copyLink(e, `file:${f.id}`, driveLink)}
-                    title="Copy Google Drive link"
-                    aria-label="Copy link for {f.name}"
+                    class:copied={copiedKey === `folder:${fo.id}`}
+                    onclick={(e) => copyLink(e, `folder:${fo.id}`, folderLink)}
+                    title="Copy Google Drive folder link"
+                    aria-label="Copy folder link"
                   >
-                    {copiedKey === `file:${f.id}` ? '✓' : 'Copy'}
+                    {copiedKey === `folder:${fo.id}` ? '✓' : 'Copy'}
                   </button>
                   <a
-                    class="act-btn icon-only"
-                    href={driveLink}
+                    class="act-btn icon-only desktop-only-inline"
+                    href={folderLink}
                     target="_blank"
                     rel="noopener noreferrer"
-                    title="Open in Google Drive"
-                    aria-label="Open {f.name} in Google Drive"
+                    title="Open folder in Google Drive"
+                    aria-label="Open folder in Google Drive"
                   >
                     ↗
                   </a>
                 {/if}
-                {#if f.origin !== 'existing'}
-                  <a
-                    class="act-btn icon-only desktop-only-inline"
-                    href="/api/files/{f.id}/download"
-                    download={f.name}
-                    title="Download file"
-                    aria-label="Download {f.name}"
-                  >
-                    ↓
-                  </a>
-                  <button
-                    class="act-btn icon-only danger desktop-only-inline"
-                    onclick={(e) => trashFile(e, f)}
-                    title="Move to Trash"
-                    aria-label="Move {f.name} to Trash"
-                  >
-                    ✕
-                  </button>
-                {/if}
-              {:else}
-                <button class="act-btn" onclick={(e) => restoreFile(e, f)}>Restore</button>
-                <button class="act-btn danger" onclick={(e) => purgeFile(e, f)}>Delete</button>
-              {/if}
+                <button
+                  class="act-btn icon-only"
+                  onclick={() => onUploadToFolder(fo.id)}
+                  title="Upload file into {fo.name}"
+                  aria-label="Upload into {fo.name}"
+                >
+                  ↑
+                </button>
+              </div>
             </div>
-          </div>
-        {/if}
-      {/each}
+
+          {:else if row.file}
+            {@const f = row.file}
+            {@const driveLink = driveUrlForFile(f)}
+            {@const inlineOk = canPreviewInline(f)}
+            <div
+              class="tree-row file-row"
+              class:kbd-selected={isSearching && row.hitIndex === activeHitIdx}
+              style="--depth: {row.depth};"
+            >
+              <a
+                class="row-main file-main"
+                href={inlineOk ? `?preview=${encodeURIComponent(f.id)}` : driveLink}
+                target={inlineOk ? undefined : '_blank'}
+                rel={inlineOk ? undefined : 'noopener noreferrer'}
+                onclick={(e) => {
+                  if (inlineOk && isPlainLeftClick(e)) {
+                    e.preventDefault()
+                    onSelectFile(f)
+                  }
+                }}
+              >
+                <span class="chevron-spacer"></span>
+                <svg class="ico file-ico" viewBox="0 0 16 16" aria-hidden="true">
+                  <path
+                    fill="currentColor"
+                    d="M3.5 1.5A1.5 1.5 0 0 0 2 3v10a1.5 1.5 0 0 0 1.5 1.5h9A1.5 1.5 0 0 0 14 13V5.62a1.5 1.5 0 0 0-.44-1.06L10.44 1.44A1.5 1.5 0 0 0 9.38 1H3.5Zm5.5 1.25V5.5h2.75L9 2.75Z"
+                  />
+                </svg>
+                <div class="text-stack">
+                  <div class="primary-line">
+                    {#if isSearching && row.folderPath}
+                      <span class="path-prefix">
+                        {#each splitHighlighted(row.folderPath, row.pathPositions) as seg}
+                          {#if seg.hit}<mark class="fzf-hl">{seg.text}</mark>{:else}{seg.text}{/if}
+                        {/each}/
+                      </span>
+                    {/if}
+                    <span class="file-name">
+                      {#each splitHighlighted(f.name, row.namePositions) as seg}
+                        {#if seg.hit}<mark class="fzf-hl">{seg.text}</mark>{:else}{seg.text}{/if}
+                      {/each}
+                    </span>
+                  </div>
+                  <!-- Mobile subtitle: Account + Size -->
+                  <div class="mobile-sub">
+                    <span class="sub-acc">
+                      <i class="acc-dot" style="background: {f.accountColor};"></i>
+                      <span>{f.accountEmail}</span>
+                    </span>
+                    <span>· {formatBytes(f.sizeBytes)}</span>
+                  </div>
+                </div>
+              </a>
+
+              <!-- Desktop Columns -->
+              <div class="col-acc desktop-only" title="{f.accountAlias} ({f.accountEmail})">
+                <i class="acc-dot" style="background: {f.accountColor};"></i>
+                <span class="acc-text">{f.accountEmail}</span>
+              </div>
+
+              <div class="col-size mono right desktop-only">{formatBytes(f.sizeBytes)}</div>
+              <div class="col-date right muted desktop-only">{friendlyDate(f.createdAt)}</div>
+
+              <div class="col-act">
+                {#if !f.trashed}
+                  {#if driveLink}
+                    <button
+                      class="act-btn"
+                      class:copied={copiedKey === `file:${f.id}`}
+                      onclick={(e) => copyLink(e, `file:${f.id}`, driveLink)}
+                      title="Copy Google Drive link"
+                      aria-label="Copy link for {f.name}"
+                    >
+                      {copiedKey === `file:${f.id}` ? '✓' : 'Copy'}
+                    </button>
+                    <a
+                      class="act-btn icon-only"
+                      href={driveLink}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      title="Open in Google Drive"
+                      aria-label="Open {f.name} in Google Drive"
+                    >
+                      ↗
+                    </a>
+                  {/if}
+                  {#if f.origin !== 'existing'}
+                    <a
+                      class="act-btn icon-only desktop-only-inline"
+                      href="/api/files/{f.id}/download"
+                      download={f.name}
+                      title="Download file"
+                      aria-label="Download {f.name}"
+                    >
+                      ↓
+                    </a>
+                    <button
+                      class="act-btn icon-only danger desktop-only-inline"
+                      onclick={(e) => trashFile(e, f)}
+                      title="Move to Trash"
+                      aria-label="Move {f.name} to Trash"
+                    >
+                      ✕
+                    </button>
+                  {/if}
+                {:else}
+                  <button class="act-btn" onclick={(e) => restoreFile(e, f)}>Restore</button>
+                  <button class="act-btn danger" onclick={(e) => purgeFile(e, f)}>Delete</button>
+                {/if}
+              </div>
+            </div>
+          {/if}
+        {/each}
+      </div>
     {/if}
   </div>
 </div>
@@ -740,7 +1104,8 @@
     border-radius: 4px;
     font-weight: 500;
   }
-  .path-link:hover, .path-link.active {
+  .path-link:hover,
+  .path-link.active {
     color: var(--ink-primary);
     background: rgba(255, 255, 255, 0.06);
   }
@@ -793,12 +1158,51 @@
     top: 0;
     z-index: 10;
     user-select: none;
+    flex-shrink: 0;
   }
 
   .tree-head .col-name {
     display: flex;
     align-items: center;
     gap: 12px;
+  }
+
+  .fzf-col-label {
+    color: var(--accent-terra);
+  }
+
+  .fzf-meta-strip {
+    min-height: 30px;
+    padding: 4px 16px;
+    background: #121614;
+    border-bottom: 1px solid var(--border-subtle);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    font-size: 12px;
+    color: var(--ink-secondary);
+    flex-shrink: 0;
+  }
+
+  .fzf-counts {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+  }
+  .fzf-counts strong {
+    color: var(--ink-primary);
+  }
+  .fzf-ms {
+    color: var(--ink-muted);
+  }
+  .fzf-updating {
+    margin-left: 6px;
+    color: #9be8e0;
+  }
+  .fzf-syntax-hint {
+    font-size: 11px;
+    color: var(--ink-muted);
   }
 
   .sort-btn {
@@ -810,8 +1214,11 @@
     cursor: pointer;
     text-align: left;
   }
-  .sort-btn:hover {
+  .sort-btn:not(:disabled):hover {
     color: var(--ink-primary);
+  }
+  .sort-btn:disabled {
+    cursor: default;
   }
   .right {
     text-align: right;
@@ -837,22 +1244,54 @@
     -webkit-overflow-scrolling: touch;
   }
 
+  .virtual-spacer {
+    box-sizing: border-box;
+  }
+
+  /* Strict row height enables jitter-free O(1) virtual scrolling across 1M+ rows */
   .tree-row {
-    min-height: 38px;
+    height: 40px;
     border-bottom: 1px solid rgba(242, 237, 226, 0.05);
     font-size: 14px;
+    box-sizing: border-box;
   }
 
   .tree-row:hover {
     background: rgba(242, 237, 226, 0.045);
   }
 
+  .tree-row.kbd-selected {
+    background: rgba(224, 109, 83, 0.13);
+    box-shadow: inset 3px 0 0 var(--accent-terra);
+  }
+
+  .aux-row {
+    grid-template-columns: 1fr;
+  }
+
+  .load-more-btn {
+    height: 30px;
+    padding: 0 12px;
+    border-radius: 6px;
+    border: 1px solid var(--border-subtle);
+    background: rgba(242, 237, 226, 0.05);
+    color: var(--accent-terra);
+    font-size: 12.5px;
+    font-weight: 600;
+    cursor: pointer;
+    justify-self: start;
+  }
+  .load-more-btn:hover {
+    background: rgba(242, 237, 226, 0.1);
+    border-color: var(--border-strong);
+  }
+
   .row-main {
     width: 100%;
-    min-height: 38px;
+    height: 39px;
     background: none;
     border: 0;
-    padding: 4px 0;
+    padding: 0;
     padding-left: calc(var(--depth, 0) * 18px);
     display: flex;
     align-items: center;
@@ -912,8 +1351,18 @@
   .primary-line {
     display: flex;
     align-items: center;
-    gap: 7px;
+    gap: 5px;
     min-width: 0;
+  }
+
+  .path-prefix {
+    color: var(--ink-muted);
+    font-size: 12.5px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    max-width: 42%;
+    flex-shrink: 1;
   }
 
   .folder-name {
@@ -945,6 +1394,14 @@
     color: #ffffff;
     text-decoration: underline;
     text-underline-offset: 2px;
+  }
+
+  .fzf-hl {
+    background: rgba(224, 109, 83, 0.24);
+    color: #ffb899;
+    font-weight: 700;
+    border-radius: 2px;
+    padding: 0;
   }
 
   .mobile-sub {
@@ -996,7 +1453,6 @@
     white-space: nowrap;
   }
 
-  /* Always visible action buttons (works on iPad, Android tablets, phones, and desktop) */
   .col-act {
     display: flex;
     justify-content: flex-end;
@@ -1053,7 +1509,7 @@
   }
   .tree-empty p {
     margin: 0;
-    max-width: 360px;
+    max-width: 380px;
   }
 
   .muted {
@@ -1080,14 +1536,13 @@
 
     .tree-row {
       grid-template-columns: minmax(0, 1fr) auto;
-      min-height: 58px;
-      padding: 4px 12px;
+      height: 60px;
+      padding: 0 12px;
       column-gap: 8px;
     }
 
     .row-main {
-      min-height: 50px;
-      padding: 6px 0;
+      height: 59px;
       padding-left: calc(min(var(--depth, 0), 5) * 13px);
       background-image: repeating-linear-gradient(
         to right,

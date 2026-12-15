@@ -16,6 +16,7 @@ import (
 	"sync"
 	"testing"
 	"testing/fstest"
+	"time"
 
 	"tessera/internal/crypto"
 	"tessera/internal/gdrive"
@@ -24,10 +25,11 @@ import (
 	"tessera/internal/store"
 )
 
-type mockGoogleDrive struct {
-	mu      sync.Mutex
-	nextAcc int
-	quotas  map[string]struct{ limit, usage int64 }
+	type mockGoogleDrive struct {
+	mu        sync.Mutex
+	nextAcc   int
+	syncDelay time.Duration
+	quotas    map[string]struct{ limit, usage int64 }
 	blobs   map[string]struct {
 		name string
 		mime string
@@ -113,6 +115,12 @@ func newMockGoogleServer(t *testing.T) (*httptest.Server, *mockGoogleDrive) {
 		}
 		// Full metadata-only tree crawl ("'me' in owners and trashed = false")
 		if strings.Contains(q, "'me' in owners") {
+			mg.mu.Lock()
+			delay := mg.syncDelay
+			mg.mu.Unlock()
+			if delay > 0 {
+				time.Sleep(delay)
+			}
 			tok := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
 			if tok == "tok_acc_1" {
 				_ = json.NewEncoder(w).Encode(map[string]any{
@@ -348,14 +356,30 @@ func TestEndToEndFederationAndSecurity(t *testing.T) {
 	connectAccount() // drive1@example.com (2 GB free)
 	connectAccount() // drive2@example.com (12 GB free)
 
-	_, accBytes := doJSON(http.MethodGet, "/api/accounts", "")
+	// Wait for background Drive syncs triggered by OAuth connect to complete
+	waitDeadline := time.Now().Add(5 * time.Second)
 	var accList struct {
 		Accounts []struct {
-			ID    string `json:"id"`
-			Email string `json:"email"`
+			ID      string `json:"id"`
+			Email   string `json:"email"`
+			Syncing bool   `json:"syncing"`
 		} `json:"accounts"`
+		Pool struct {
+			AnySyncing bool `json:"anySyncing"`
+		} `json:"pool"`
 	}
-	_ = json.Unmarshal(accBytes, &accList)
+	for {
+		_, accBytes := doJSON(http.MethodGet, "/api/accounts", "")
+		accList.Accounts = nil
+		_ = json.Unmarshal(accBytes, &accList)
+		if len(accList.Accounts) == 2 && !accList.Pool.AnySyncing {
+			break
+		}
+		if time.Now().After(waitDeadline) {
+			t.Fatalf("timed out waiting for background account syncs to finish: %+v", accList)
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
 	if len(accList.Accounts) != 2 {
 		t.Fatalf("expected 2 connected Google Drives, got %d", len(accList.Accounts))
 	}
@@ -490,5 +514,146 @@ func TestEndToEndFederationAndSecurity(t *testing.T) {
 	mg.mu.Unlock()
 	if revokedCount != 1 {
 		t.Fatalf("expected Google token revoke to be called once, got %d", revokedCount)
+	}
+}
+
+func TestNonBlockingOAuthCallbackAndFzfEndpoints(t *testing.T) {
+	tmpDir := t.TempDir()
+	vault, err := crypto.LoadOrCreateVault(filepath.Join(tmpDir, "master.key"), "")
+	if err != nil {
+		t.Fatalf("init vault: %v", err)
+	}
+	st, err := store.Open(filepath.Join(tmpDir, "tessera.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	mockGoogle, mg := newMockGoogleServer(t)
+	defer mockGoogle.Close()
+	// Simulate a slow 450ms Google Drive metadata crawl
+	mg.syncDelay = 450 * time.Millisecond
+
+	gd := gdrive.NewClient()
+	gd.AuthBaseURL = mockGoogle.URL + "/auth"
+	gd.TokenURL = mockGoogle.URL + "/token"
+	gd.RevokeURL = mockGoogle.URL + "/revoke"
+	gd.UserInfoURL = mockGoogle.URL + "/userinfo"
+	gd.DriveAPIBaseURL = mockGoogle.URL + "/drive/v3"
+	gd.DriveUploadBaseURL = mockGoogle.URL + "/upload/drive/v3"
+
+	appSrv := httptest.NewServer(server.New(st, vault, gd, server.Config{
+		ListenAddr:               "127.0.0.1:8480",
+		BuiltinOAuthClientID:     "builtin-cid",
+		BuiltinOAuthClientSecret: "builtin-csec",
+	}))
+	defer appSrv.Close()
+
+	jar, _ := cookiejar.New(nil)
+	client := &http.Client{
+		Jar: jar,
+		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+
+	resp, err := client.Post(appSrv.URL+"/api/auth/setup", "application/json", strings.NewReader(`{"username":"dad","password":"family-vault-password"}`))
+	if err != nil || resp.StatusCode != http.StatusCreated {
+		t.Fatalf("setup failed: %v", err)
+	}
+	var setupRes struct {
+		CSRFToken string `json:"csrfToken"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&setupRes)
+	resp.Body.Close()
+
+	doReq := func(method, path string) (*http.Response, []byte) {
+		req, _ := http.NewRequest(method, appSrv.URL+path, nil)
+		req.Header.Set("X-Tessera-CSRF", setupRes.CSRFToken)
+		r, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("%s %s: %v", method, path, err)
+		}
+		b, _ := io.ReadAll(r.Body)
+		r.Body.Close()
+		return r, b
+	}
+
+	_, startBytes := doReq(http.MethodPost, "/api/oauth/google/start")
+	var startPayload struct {
+		AuthURL string `json:"authUrl"`
+	}
+	_ = json.Unmarshal(startBytes, &startPayload)
+	u, _ := url.Parse(startPayload.AuthURL)
+	state := u.Query().Get("state")
+
+	// Browser hits GET /api/oauth/google/callback — MUST redirect immediately without waiting 450ms for Drive sync!
+	cbStart := time.Now()
+	cbRes, _ := doReq(http.MethodGet, "/api/oauth/google/callback?code=fastcode&state="+url.QueryEscape(state))
+	cbElapsed := time.Since(cbStart)
+
+	if cbRes.StatusCode != http.StatusFound {
+		t.Fatalf("expected 302 Found redirect on OAuth callback, got %d", cbRes.StatusCode)
+	}
+	if !strings.Contains(cbRes.Header.Get("Location"), "oauth=connected") {
+		t.Fatalf("expected oauth=connected redirect location, got %q", cbRes.Header.Get("Location"))
+	}
+	if cbElapsed >= 300*time.Millisecond {
+		t.Fatalf("OAuth callback blocked on Drive sync (%v >= 300ms); expected immediate redirect!", cbElapsed)
+	}
+
+	// Immediately query /api/accounts and verify live syncing=true status is exposed
+	_, liveAccBytes := doReq(http.MethodGet, "/api/accounts")
+	var liveAcc struct {
+		Accounts []struct {
+			Email     string `json:"email"`
+			Syncing   bool   `json:"syncing"`
+			SyncStage string `json:"syncStage"`
+		} `json:"accounts"`
+		Pool struct {
+			AnySyncing   bool `json:"anySyncing"`
+			SyncingCount int  `json:"syncingCount"`
+		} `json:"pool"`
+	}
+	_ = json.Unmarshal(liveAccBytes, &liveAcc)
+	if len(liveAcc.Accounts) != 1 || !liveAcc.Accounts[0].Syncing || !liveAcc.Pool.AnySyncing {
+		t.Fatalf("expected account to report syncing=true while background sync runs, got %+v", liveAcc)
+	}
+
+	// Wait for background sync to finish
+	deadline := time.Now().Add(4 * time.Second)
+	for {
+		_, b := doReq(http.MethodGet, "/api/accounts")
+		_ = json.Unmarshal(b, &liveAcc)
+		if !liveAcc.Pool.AnySyncing {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for slow background Drive sync to complete")
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	// Verify /api/search fzf fuzzy subsequence query ("25ret" -> "2025-return.pdf") + highlight positions
+	sRes, sBytes := doReq(http.MethodGet, "/api/search?q=25ret")
+	if sRes.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on /api/search, got %d: %s", sRes.StatusCode, string(sBytes))
+	}
+	var searchOut struct {
+		TotalFileMatches int `json:"totalFileMatches"`
+		Files            []struct {
+			FolderPath    string `json:"folderPath"`
+			NamePositions []int  `json:"namePositions"`
+			File          struct {
+				Name string `json:"name"`
+			} `json:"file"`
+		} `json:"files"`
+	}
+	_ = json.Unmarshal(sBytes, &searchOut)
+	if searchOut.TotalFileMatches != 1 || len(searchOut.Files) != 1 || searchOut.Files[0].File.Name != "2025-return.pdf" {
+		t.Fatalf("expected fzf query '25ret' to match '2025-return.pdf', got %+v", searchOut)
+	}
+	if searchOut.Files[0].FolderPath != "Tax Archives" || len(searchOut.Files[0].NamePositions) != 5 {
+		t.Fatalf("expected folderPath='Tax Archives' and 5 highlighted char positions, got %+v", searchOut.Files[0])
 	}
 }

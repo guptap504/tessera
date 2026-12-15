@@ -111,7 +111,11 @@ jobs:
         run: |
           mkdir -p dist/stage
           BIN_NAME="tessera${{ matrix.ext }}"
-          LDFLAGS="-s -w"
+          case "${GITHUB_REF}" in
+            refs/tags/v*) APP_VER="${GITHUB_REF_NAME}" ;;
+            *) APP_VER="dev-$(printf '%.7s' "${GITHUB_SHA}")" ;;
+          esac
+          LDFLAGS="-s -w -X main.buildVersion=${APP_VER}"
           if [ -n "$OAUTH_CLIENT_ID" ]; then
             LDFLAGS="$LDFLAGS -X main.buildOAuthClientID=$OAUTH_CLIENT_ID"
           fi

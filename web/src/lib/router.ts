@@ -1,5 +1,5 @@
 export type NavSection = 'files' | 'trash' | 'activity'
-export type SettingsTab = 'drives' | 'routing' | 'oauth' | 'tailscale'
+export type SettingsTab = 'drives' | 'routing' | 'sync' | 'oauth' | 'tailscale'
 
 export interface RouteState {
   section: NavSection
@@ -11,7 +11,7 @@ export interface RouteState {
   settingsTab: SettingsTab | null
 }
 
-const validSettingsTabs = new Set<SettingsTab>(['drives', 'routing', 'oauth', 'tailscale'])
+const validSettingsTabs = new Set<SettingsTab>(['drives', 'routing', 'sync', 'oauth', 'tailscale'])
 
 export function parseLocation(loc: Pick<Location, 'pathname' | 'search'> = window.location): RouteState {
   const cleanPath = loc.pathname.replace(/\/+$/, '') || '/'

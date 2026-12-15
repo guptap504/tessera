@@ -168,7 +168,7 @@ Wants=network-online.target
 Type=simple
 ExecStart=%s
 WorkingDirectory=%s
-Restart=on-failure
+Restart=always
 RestartSec=3
 
 [Install]

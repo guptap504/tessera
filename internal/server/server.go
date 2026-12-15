@@ -11,13 +11,16 @@ import (
 	"path"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"tessera/internal/crypto"
 	"tessera/internal/gdrive"
 	"tessera/internal/netinfo"
 	"tessera/internal/router"
+	"tessera/internal/search"
 	"tessera/internal/store"
+	"tessera/internal/updater"
 )
 
 const sessionCookieName = "tessera_session"
@@ -30,17 +33,51 @@ type Config struct {
 	StaticFS                 fs.FS
 	BuiltinOAuthClientID     string
 	BuiltinOAuthClientSecret string
+	AppVersion               string
+	GitHubRepo               string
+	GitHubAPIBaseURL         string
+	UpdaterExecutablePath    string
+	UpdaterGOOS              string
+	UpdaterGOARCH            string
+	UpdaterSkipExecVerify    bool
+	UpdateInitialDelay       time.Duration
+	UpdateCheckInterval      time.Duration
+	AutoSyncTickUnit         time.Duration
+	DisableBackgroundLoops   bool
+	OnSelfUpdateReady        func(newVersion, exePath string)
+}
+
+type accountSyncState struct {
+	stage      string
+	itemsFound int
+	startedAt  time.Time
+	lastErr    string
+	cancel     context.CancelFunc
+	done       chan struct{}
 }
 
 type Server struct {
-	store    *store.Store
-	vault    *crypto.Vault
-	drive    *gdrive.Client
-	selector *router.Selector
-	cfg      Config
-	mux      *http.ServeMux
-	limiter  *ipRateLimiter
-	tokenMu  sync.Mutex
+	store            *store.Store
+	vault            *crypto.Vault
+	drive            *gdrive.Client
+	selector         *router.Selector
+	index            *search.Index
+	updater          *updater.Manager
+	cfg              Config
+	mux              *http.ServeMux
+	limiter          *ipRateLimiter
+	tokenMu          sync.Mutex
+	syncMu           sync.Mutex
+	syncStates       map[string]*accountSyncState
+	activeUploads    atomic.Int64
+	bgCtx            context.Context
+	bgCancel         context.CancelFunc
+	bgWg             sync.WaitGroup
+	closeOnce        sync.Once
+	autoSyncWakeCh   chan struct{}
+	autoUpdateWakeCh chan struct{}
+	schedMu          sync.Mutex
+	nextAutoSyncAt   *time.Time
 }
 
 type ctxKey int
@@ -58,17 +95,73 @@ func New(st *store.Store, vault *crypto.Vault, driveClient *gdrive.Client, cfg C
 		driveClient = gdrive.NewClient()
 	}
 
+	idx := search.NewIndex()
+	_ = idx.Rebuild(context.Background(), st)
+
+	bgCtx, bgCancel := context.WithCancel(context.Background())
+
 	s := &Server{
-		store:    st,
-		vault:    vault,
-		drive:    driveClient,
-		selector: router.NewSelector(st),
-		cfg:      cfg,
-		mux:      http.NewServeMux(),
-		limiter:  newIPRateLimiter(10, time.Minute),
+		store:            st,
+		vault:            vault,
+		drive:            driveClient,
+		selector:         router.NewSelector(st),
+		index:            idx,
+		cfg:              cfg,
+		mux:              http.NewServeMux(),
+		limiter:          newIPRateLimiter(10, time.Minute),
+		syncStates:       make(map[string]*accountSyncState),
+		bgCtx:            bgCtx,
+		bgCancel:         bgCancel,
+		autoSyncWakeCh:   make(chan struct{}, 1),
+		autoUpdateWakeCh: make(chan struct{}, 1),
 	}
+
+	s.updater = updater.NewManager(updater.Config{
+		Repo:             cfg.GitHubRepo,
+		APIBaseURL:       cfg.GitHubAPIBaseURL,
+		CurrentVersion:   cfg.AppVersion,
+		GOOS:             cfg.UpdaterGOOS,
+		GOARCH:           cfg.UpdaterGOARCH,
+		ExecutablePath:   cfg.UpdaterExecutablePath,
+		VerifyBinaryExec: !cfg.UpdaterSkipExecVerify,
+		CanApplyNow:      s.isIdleForSelfUpdate,
+		OnChecked: func(checkedAt time.Time, latestVersion string) {
+			_ = st.RecordUpdateCheck(context.Background(), checkedAt, latestVersion)
+		},
+		OnApplied: func(newVersion, exePath string) {
+			_ = st.LogActivity(context.Background(), "APP_UPDATED", fmt.Sprintf("Installed Tessera update %s from GitHub Releases", newVersion), "")
+			if cfg.OnSelfUpdateReady != nil {
+				cfg.OnSelfUpdateReady(newVersion, exePath)
+			}
+		},
+	})
+	if savedCfg, err := st.GetSystemSettings(context.Background()); err == nil {
+		s.updater.SeedPersistedState(savedCfg.LastUpdateCheckAt, savedCfg.LatestSeenVersion)
+	}
+
 	s.registerRoutes()
+
+	if !cfg.DisableBackgroundLoops {
+		s.bgWg.Add(2)
+		go s.runAutoSyncLoop(bgCtx)
+		go s.runAutoUpdateLoop(bgCtx)
+	}
 	return s
+}
+
+// Close stops background auto-sync and auto-update schedulers cleanly.
+func (s *Server) Close() {
+	s.closeOnce.Do(func() {
+		if s.bgCancel != nil {
+			s.bgCancel()
+		}
+		s.bgWg.Wait()
+	})
+}
+
+// RebuildIndex forces a full refresh of the in-memory tree and fzf search index from SQLite.
+func (s *Server) RebuildIndex(ctx context.Context) error {
+	return s.index.Rebuild(ctx, s.store)
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -94,7 +187,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func (s *Server) registerRoutes() {
 	// Public / bootstrap endpoints
 	s.mux.HandleFunc("GET /api/health", func(w http.ResponseWriter, _ *http.Request) {
-		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+		writeJSON(w, http.StatusOK, map[string]string{
+			"status":  "ok",
+			"version": s.updater.Status().CurrentVersion,
+		})
 	})
 	s.mux.HandleFunc("GET /api/bootstrap", s.handleBootstrap)
 	s.mux.HandleFunc("POST /api/auth/setup", s.handleAuthSetup)
@@ -123,6 +219,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("PATCH /api/folders/{id}", s.requireAuth(s.handleUpdateFolder))
 	s.mux.HandleFunc("DELETE /api/folders/{id}", s.requireAuth(s.handleDeleteFolder))
 
+	s.mux.HandleFunc("GET /api/tree", s.requireAuth(s.handleListTree))
+	s.mux.HandleFunc("GET /api/search", s.requireAuth(s.handleSearch))
 	s.mux.HandleFunc("GET /api/files", s.requireAuth(s.handleListFiles))
 	s.mux.HandleFunc("GET /api/files/{id}", s.requireAuth(s.handleGetFile))
 	s.mux.HandleFunc("POST /api/files/upload", s.requireAuth(s.handleStreamUpload))
@@ -135,6 +233,10 @@ func (s *Server) registerRoutes() {
 
 	s.mux.HandleFunc("GET /api/activity", s.requireAuth(s.handleListActivity))
 	s.mux.HandleFunc("GET /api/system/backup", s.requireAuth(s.handleSystemBackup))
+	s.mux.HandleFunc("GET /api/system/settings", s.requireAuth(s.handleGetSystemSettings))
+	s.mux.HandleFunc("PUT /api/system/settings", s.requireAuth(s.handleSaveSystemSettings))
+	s.mux.HandleFunc("POST /api/system/update/check", s.requireAuth(s.handleCheckForUpdates))
+	s.mux.HandleFunc("POST /api/system/update/apply", s.requireAuth(s.handleApplyUpdate))
 
 	// Embedded Svelte frontend SPA fallback
 	s.mux.HandleFunc("/", s.handleSPA)

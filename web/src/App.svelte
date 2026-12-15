@@ -16,7 +16,6 @@
     BootstrapState,
     DriveAccount,
     FileItem,
-    FolderItem,
     MeshStatus,
     PoolSummary,
     RoutingPolicy,
@@ -27,6 +26,7 @@
   let hasOwner = $state(false)
   let authenticated = $state(false)
   let username = $state('')
+  let appVersion = $state('')
   let tailscale = $state<MeshStatus>({
     detected: false,
     ipv4: [],
@@ -52,8 +52,10 @@
   let pushedPreviewHistory = false
   let pushedSettingsHistory = false
 
-  // Tree expansion state
+  // Tree expansion & refresh trigger state
   let expandedIds = $state<Set<string>>(new Set())
+  let treeRefreshVersion = $state(0)
+  let totalFolderCount = $state(0)
 
   // Workspace data
   let accounts = $state<DriveAccount[]>([])
@@ -65,20 +67,18 @@
     managedFiles: 0,
     managedBytes: 0,
     hasUnlimited: false,
+    syncingCount: 0,
+    anySyncing: false,
   })
   let routingPolicy = $state<RoutingPolicy>({ mode: 'most_available', roundRobinCursor: 0 })
-
-  let allActiveFiles = $state<FileItem[]>([])
-  let trashedFiles = $state<FileItem[]>([])
-  let allFolders = $state<FolderItem[]>([])
 
   let uploadTargetAccountId = $state('')
   let pendingUploadFolderId = $state<string | null>(null)
   let fileInputEl = $state<HTMLInputElement | null>(null)
   let searchInputEl = $state<HTMLInputElement | null>(null)
+  let fileTreeRef = $state<ReturnType<typeof FileTree> | null>(null)
 
-  let filesLoading = $state(false)
-  let syncingAll = $state(false)
+  let syncingRequestBusy = $state(false)
 
   let previewFile = $state<FileItem | null>(null)
   let toast = $state<{ kind: 'ok' | 'err'; text: string } | null>(null)
@@ -88,14 +88,14 @@
   let dockCollapsed = $state(false)
 
   let legacyScopeAccounts = $derived(accounts.filter((a) => a.scopeMode === 'drive_file'))
-  let displayedFiles = $derived(navSection === 'trash' ? trashedFiles : allActiveFiles)
-  let allExpanded = $derived(allFolders.length > 0 && expandedIds.size >= allFolders.length)
+  let syncingAccounts = $derived(accounts.filter((a) => Boolean(a.syncing)))
+  let anyAccountSyncing = $derived(syncingAccounts.length > 0 || Boolean(pool.anySyncing))
 
   function showToast(kind: 'ok' | 'err', text: string) {
     toast = { kind, text }
     setTimeout(() => {
       if (toast?.text === text) toast = null
-    }, 3200)
+    }, 3600)
   }
 
   function snapshotRoute(): RouteState {
@@ -122,12 +122,66 @@
     }
   })
 
+  // Live background Drive sync polling: updates progress stages and refreshes visible tree when complete
+  $effect(() => {
+    if (!authenticated || !anyAccountSyncing) return
+
+    let active = true
+    let polling = false
+
+    const interval = setInterval(async () => {
+      if (!active || polling) return
+      polling = true
+      try {
+        const prevSyncingIds = new Set(accounts.filter((a) => a.syncing).map((a) => a.id))
+        const prevManagedFiles = pool.managedFiles
+
+        await loadAccounts()
+        if (!active) return
+
+        const nowSyncingIds = new Set(accounts.filter((a) => a.syncing).map((a) => a.id))
+        let finishedAny = false
+        const finishedErrors: string[] = []
+        for (const id of prevSyncingIds) {
+          if (!nowSyncingIds.has(id)) {
+            finishedAny = true
+            const acc = accounts.find((a) => a.id === id)
+            if (acc?.lastError) {
+              finishedErrors.push(`${acc.email}: ${acc.lastError}`)
+            }
+          }
+        }
+
+        if (finishedAny || pool.managedFiles !== prevManagedFiles) {
+          treeRefreshVersion += 1
+        }
+
+        if (prevSyncingIds.size > 0 && nowSyncingIds.size === 0) {
+          if (finishedErrors.length > 0) {
+            showToast('err', `Sync finished with errors: ${finishedErrors.join('; ')}`)
+          } else {
+            showToast('ok', 'Google Drive sync complete!')
+          }
+        }
+      } catch {
+        // transient network hiccup during poll; retry next tick
+      } finally {
+        polling = false
+      }
+    }, 1200)
+
+    return () => {
+      active = false
+      clearInterval(interval)
+    }
+  })
+
   onMount(() => {
     const params = new URLSearchParams(window.location.search)
     const oauthState = params.get('oauth')
     if (oauthState === 'connected') {
       const email = params.get('email') || 'Google Drive'
-      showToast('ok', `Added ${email}`)
+      showToast('ok', `Connected ${email} — syncing Drive in the background…`)
       window.history.replaceState(null, '', '/files')
     } else if (oauthState === 'error') {
       showToast('err', `Could not connect Google account: ${params.get('reason') || 'cancelled'}`)
@@ -184,13 +238,8 @@
   }
 
   async function applyRouteTransition(next: RouteState) {
-    const prev = snapshotRoute()
     syncStateVars(next)
     if (!authenticated) return
-
-    if (next.section === 'trash' && prev.section !== 'trash') {
-      await loadTrash()
-    }
     await resolvePreviewTarget(next.previewId)
   }
 
@@ -220,12 +269,6 @@
       return
     }
     if (previewFile?.id === targetId) return
-    const found =
-      allActiveFiles.find((f) => f.id === targetId) || trashedFiles.find((f) => f.id === targetId)
-    if (found) {
-      previewFile = found
-      return
-    }
     try {
       const res = await apiRequest<{ file: FileItem }>(`/api/files/${encodeURIComponent(targetId)}`)
       if (previewFileId === targetId) {
@@ -275,12 +318,8 @@
     expandedIds = next
   }
 
-  function toggleExpandAll() {
-    if (allExpanded) {
-      expandedIds = new Set()
-    } else {
-      expandedIds = new Set(allFolders.map((f) => f.id))
-    }
+  function collapseAllFolders() {
+    expandedIds = new Set()
   }
 
   async function loadBootstrap() {
@@ -290,6 +329,7 @@
       hasOwner = data.hasOwner
       authenticated = data.authenticated
       username = data.username || ''
+      appVersion = data.version || ''
       tailscale = data.tailscale
       if (data.csrfToken) setCSRFToken(data.csrfToken)
       if (data.authenticated) {
@@ -348,42 +388,21 @@
     routingPolicy = res.routingPolicy
   }
 
-  async function loadFullTree() {
-    filesLoading = true
-    try {
-      const res = await apiRequest<{ files: FileItem[]; folders: FolderItem[] }>('/api/files?all=1')
-      allActiveFiles = res.files
-      allFolders = res.folders
-    } finally {
-      filesLoading = false
-    }
-  }
-
-  async function loadTrash() {
-    const res = await apiRequest<{ files: FileItem[] }>('/api/files?trashed=1')
-    trashedFiles = res.files
-  }
-
   async function refreshWorkspace() {
-    const tasks: Promise<unknown>[] = [loadAccounts(), loadFullTree()]
-    if (navSection === 'trash') tasks.push(loadTrash())
-    await Promise.all(tasks)
+    await loadAccounts()
+    treeRefreshVersion += 1
   }
 
   async function syncAllDrives() {
-    syncingAll = true
+    syncingRequestBusy = true
     try {
-      const res = await apiRequest<{ errors?: string[] }>('/api/accounts/sync-all', { method: 'POST' })
-      await refreshWorkspace()
-      if (res.errors && res.errors.length > 0) {
-        showToast('err', `Refreshed with warnings: ${res.errors.join('; ')}`)
-      } else {
-        showToast('ok', 'Files refreshed from Google Drive.')
-      }
+      await apiRequest('/api/accounts/sync-all', { method: 'POST' })
+      await loadAccounts()
+      showToast('ok', 'Syncing Google Drives in the background…')
     } catch (err: any) {
       showToast('err', err.message)
     } finally {
-      syncingAll = false
+      syncingRequestBusy = false
     }
   }
 
@@ -391,6 +410,15 @@
     searchQuery = q
     const next: RouteState = { ...snapshotRoute(), q }
     window.history.replaceState(null, '', buildURL(next))
+  }
+
+  function onSearchInputKeyDown(e: KeyboardEvent) {
+    if (e.key === 'Escape' && searchQuery) {
+      e.preventDefault()
+      handleSearchInput('')
+      return
+    }
+    fileTreeRef?.handleSearchKeyDown(e)
   }
 
   function triggerUploadPicker(folderId: string | null) {
@@ -450,7 +478,7 @@
           routedEmail: uploaded.accountEmail,
           routedColor: uploaded.accountColor,
         })
-        await Promise.all([loadAccounts(), loadFullTree()])
+        await refreshWorkspace()
       } catch (err: any) {
         updateJob(jobId, {
           status: 'error',
@@ -567,9 +595,10 @@
             bind:this={searchInputEl}
             class="search-in"
             type="search"
-            placeholder="Search files or folders…"
+            placeholder="Fuzzy search files, folders, @email… (press /)"
             value={searchQuery}
             oninput={(e) => handleSearchInput((e.currentTarget as HTMLInputElement).value)}
+            onkeydown={onSearchInputKeyDown}
           />
           {#if searchQuery}
             <button class="clear-q" onclick={() => handleSearchInput('')} aria-label="Clear search">✕</button>
@@ -611,13 +640,13 @@
           <button
             class="btn btn-sm"
             onclick={syncAllDrives}
-            disabled={syncingAll || accounts.length === 0}
+            disabled={syncingRequestBusy || anyAccountSyncing || accounts.length === 0}
             title="Refresh file list from Google Drive"
           >
-            {syncingAll ? 'Refreshing…' : '↻ Refresh'}
+            {anyAccountSyncing ? 'Syncing…' : '↻ Refresh'}
           </button>
           <button class="btn btn-sm" onclick={() => openSettings('drives')}>
-            Accounts
+            Settings
           </button>
         </div>
       </div>
@@ -627,9 +656,10 @@
         <input
           class="search-in"
           type="search"
-          placeholder="Search files or folders…"
+          placeholder="Fuzzy search files or folders…"
           value={searchQuery}
           oninput={(e) => handleSearchInput((e.currentTarget as HTMLInputElement).value)}
+          onkeydown={onSearchInputKeyDown}
         />
         {#if searchQuery}
           <button class="clear-q" onclick={() => handleSearchInput('')} aria-label="Clear search">✕</button>
@@ -644,7 +674,7 @@
             class:active={selectedAccountId === '' && navSection === 'files'}
             onclick={() => navigate({ section: 'files', accountId: '' })}
           >
-            All Accounts ({allActiveFiles.length})
+            All Accounts ({pool.managedFiles.toLocaleString()})
           </button>
 
           {#each accounts as acc (acc.id)}
@@ -659,17 +689,48 @@
             >
               <i style="background: {acc.color};"></i>
               <span>{acc.email}</span>
+              {#if acc.syncing}
+                <span class="chip-spinner" title={acc.syncStage || 'Syncing…'} aria-label="Syncing"></span>
+              {/if}
             </button>
           {/each}
 
-          {#if navSection === 'files' && allFolders.length > 0}
-            <button class="acc-chip subtle-chip" onclick={toggleExpandAll}>
-              {allExpanded ? 'Collapse Folders' : 'Expand All Folders'}
+          {#if navSection === 'files' && expandedIds.size > 0 && !searchQuery.trim()}
+            <button class="acc-chip subtle-chip" onclick={collapseAllFolders}>
+              Collapse Folders
             </button>
           {/if}
         </div>
       {/if}
     </header>
+
+    {#if syncingAccounts.length > 0}
+      <div class="sync-status-strip" role="status" aria-live="polite">
+        <div class="sync-left">
+          <span class="sync-spinner" aria-hidden="true"></span>
+          {#if syncingAccounts.length === 1}
+            <i class="sync-dot" style="background: {syncingAccounts[0].color};"></i>
+            <span>
+              Syncing <strong>{syncingAccounts[0].email}</strong>
+              {#if syncingAccounts[0].syncStage}
+                — {syncingAccounts[0].syncStage}
+              {/if}
+            </span>
+          {:else}
+            <span>
+              Syncing <strong>{syncingAccounts.length} Google Drives</strong>
+              ({syncingAccounts.map((a) => a.email).join(', ')})
+              {#if syncingAccounts[0].syncStage}
+                — {syncingAccounts[0].syncStage}
+              {/if}
+            </span>
+          {/if}
+        </div>
+        <button class="btn btn-sm btn-ghost" onclick={() => openSettings('drives')}>
+          Details
+        </button>
+      </div>
+    {/if}
 
     {#if legacyScopeAccounts.length > 0}
       <div class="reconnect-strip">
@@ -682,24 +743,27 @@
       </div>
     {/if}
 
-    <!-- Unified File Tree -->
+    <!-- Unified Virtualized File Tree & fzf Search View -->
     <FileTree
-      files={displayedFiles}
-      folders={allFolders}
+      bind:this={fileTreeRef}
       {accounts}
       {selectedAccountId}
       rootFolderId={currentFolderId}
       viewSection={navSection === 'trash' ? 'trash' : 'files'}
       {searchQuery}
       {expandedIds}
-      loading={filesLoading}
+      refreshVersion={treeRefreshVersion}
+      anySyncing={anyAccountSyncing}
       onToggleFolder={toggleFolder}
-      onFocusFolder={(id) => navigate({ section: 'files', folderId: id })}
+      onFocusFolder={(id) => navigate({ section: 'files', folderId: id, q: '' })}
       onSelectFile={openPreview}
       onUploadToFolder={(fid) => triggerUploadPicker(fid)}
       onRefresh={refreshWorkspace}
       onOpenConnectDrive={() => openSettings('drives')}
       onNotifyCopied={() => showToast('ok', 'Google Drive link copied!')}
+      onTotalsChange={(t) => {
+        totalFolderCount = t.folderCount
+      }}
     />
 
     <!-- Clean Human Footer -->
@@ -709,10 +773,22 @@
           {formatBytes(pool.usedBytes)} used of {pool.hasUnlimited ? 'Unlimited' : formatBytes(pool.totalBytes)}
         </span>
         <span class="dot-sep">·</span>
-        <span>{allActiveFiles.length} {allActiveFiles.length === 1 ? 'file' : 'files'}</span>
+        <span>
+          {pool.managedFiles.toLocaleString()} {pool.managedFiles === 1 ? 'file' : 'files'}
+          {#if totalFolderCount > 0}
+            in {totalFolderCount.toLocaleString()} {totalFolderCount === 1 ? 'folder' : 'folders'}
+          {/if}
+        </span>
       </div>
 
       <div class="status-right">
+        <button
+          class="footer-btn"
+          onclick={() => openSettings('sync')}
+          title="Configure hourly auto-sync & automatic app updates"
+        >
+          Sync & Updates{appVersion ? ` (${appVersion})` : ''}
+        </button>
         <button
           class="footer-btn"
           class:active={navSection === 'trash'}
@@ -867,7 +943,7 @@
   .search-box {
     position: relative;
     flex: 1;
-    max-width: 440px;
+    max-width: 460px;
   }
 
   .mobile-search {
@@ -970,6 +1046,64 @@
     height: 8px;
     border-radius: 2.5px;
     display: inline-block;
+  }
+
+  .chip-spinner {
+    width: 11px;
+    height: 11px;
+    border-radius: 50%;
+    border: 1.8px solid rgba(60, 174, 163, 0.32);
+    border-top-color: #63dfd3;
+    animation: tessera-spin 0.8s linear infinite;
+    display: inline-block;
+  }
+
+  .sync-status-strip {
+    padding: 8px 16px;
+    background: rgba(60, 174, 163, 0.12);
+    border-bottom: 1px solid rgba(60, 174, 163, 0.34);
+    color: #c7f3ee;
+    font-size: 13.5px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 12px;
+    flex-shrink: 0;
+  }
+
+  .sync-left {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    min-width: 0;
+    flex-wrap: wrap;
+  }
+  .sync-left strong {
+    color: #ffffff;
+  }
+
+  .sync-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 2.5px;
+    display: inline-block;
+    flex-shrink: 0;
+  }
+
+  .sync-spinner {
+    width: 14px;
+    height: 14px;
+    border-radius: 50%;
+    border: 2px solid rgba(155, 232, 224, 0.28);
+    border-top-color: #63dfd3;
+    animation: tessera-spin 0.8s linear infinite;
+    flex-shrink: 0;
+  }
+
+  @keyframes tessera-spin {
+    to {
+      transform: rotate(360deg);
+    }
   }
 
   .reconnect-strip {

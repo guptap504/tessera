@@ -15,6 +15,7 @@ export interface BootstrapState {
   csrfToken?: string
   hasOAuthConfig: boolean
   hasBuiltinOAuth?: boolean
+  version?: string
   tailscale: MeshStatus
 }
 
@@ -39,6 +40,10 @@ export interface DriveAccount {
   lastSyncedAt: string | null
   sortPriority: number
   createdAt: string
+  syncing?: boolean
+  syncStage?: string
+  syncItemsFound?: number
+  syncStartedAt?: string | null
 }
 
 export interface PoolSummary {
@@ -49,11 +54,20 @@ export interface PoolSummary {
   managedFiles: number
   managedBytes: number
   hasUnlimited: boolean
+  syncingCount?: number
+  anySyncing?: boolean
 }
 
 export interface RoutingPolicy {
   mode: 'most_available' | 'round_robin' | 'priority'
   roundRobinCursor: number
+}
+
+export interface FolderAccount {
+  id: string
+  email: string
+  alias: string
+  color: string
 }
 
 export interface FolderItem {
@@ -62,9 +76,14 @@ export interface FolderItem {
   name: string
   color: string
   fileCount: number
+  totalFiles?: number
+  totalBytes?: number
+  directFiles?: number
+  subfolderCount?: number
   driveFolderId?: string
   accountIds?: string[]
   accountColors?: string[]
+  accounts?: FolderAccount[]
   createdAt: string
   updatedAt: string
 }
@@ -88,6 +107,45 @@ export interface FileItem {
   trashedAt?: string
   createdAt: string
   updatedAt: string
+}
+
+export interface TreeLevelResponse {
+  parentFolderId: string
+  folders: FolderItem[]
+  files: FileItem[]
+  breadcrumbs: FolderItem[]
+  totalDirectFiles: number
+  hasMoreFiles: boolean
+  nextOffset: number
+  totalActiveFiles: number
+  totalTrashedFiles: number
+  totalFolderCount: number
+}
+
+export interface FolderSearchHit {
+  folder: FolderItem
+  fullPath: string
+  score: number
+  namePositions?: number[]
+}
+
+export interface FileSearchHit {
+  file: FileItem
+  folderPath: string
+  score: number
+  namePositions?: number[]
+  pathPositions?: number[]
+}
+
+export interface SearchResponse {
+  query: string
+  tookMs: number
+  totalFileMatches: number
+  totalFolderHits: number
+  hasMoreFiles: boolean
+  nextOffset: number
+  folders: FolderSearchHit[]
+  files: FileSearchHit[]
 }
 
 export interface OAuthConfigView {
@@ -119,4 +177,28 @@ export interface UploadJob {
   routedEmail?: string
   routedColor?: string
   errorMessage?: string
+}
+
+export interface SystemSettingsView {
+  autoSyncEnabled: boolean
+  autoSyncIntervalMinutes: number
+  autoUpdateEnabled: boolean
+  lastAutoSyncAt?: string
+  nextAutoSyncAt?: string
+  lastUpdateCheckAt?: string
+  latestSeenVersion?: string
+}
+
+export interface UpdateStatusView {
+  currentVersion: string
+  latestVersion?: string
+  releaseUrl?: string
+  publishedAt?: string
+  updateAvailable: boolean
+  isDevBuild: boolean
+  checking: boolean
+  updating: boolean
+  stage?: string
+  lastCheckedAt?: string
+  lastError?: string
 }

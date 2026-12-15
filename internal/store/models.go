@@ -85,6 +85,10 @@ type DriveAccount struct {
 	LastSyncedAt    *time.Time `json:"lastSyncedAt"`
 	SortPriority    int        `json:"sortPriority"`
 	CreatedAt       time.Time  `json:"createdAt"`
+	Syncing         bool       `json:"syncing"`
+	SyncStage       string     `json:"syncStage,omitempty"`
+	SyncItemsFound  int        `json:"syncItemsFound,omitempty"`
+	SyncStartedAt   *time.Time `json:"syncStartedAt,omitempty"`
 }
 
 type DriveAccountInput struct {
@@ -103,17 +107,47 @@ type RoutingPolicy struct {
 	RoundRobinCursor int    `json:"roundRobinCursor"`
 }
 
+type FolderAccount struct {
+	ID    string `json:"id"`
+	Email string `json:"email"`
+	Alias string `json:"alias"`
+	Color string `json:"color"`
+}
+
 type Folder struct {
-	ID            string    `json:"id"`
-	ParentID      *string   `json:"parentId"`
-	Name          string    `json:"name"`
-	Color         string    `json:"color"`
-	FileCount     int       `json:"fileCount"`
-	DriveFolderID string    `json:"driveFolderId,omitempty"`
-	AccountIDs    []string  `json:"accountIds"`
-	AccountColors []string  `json:"accountColors"`
-	CreatedAt     time.Time `json:"createdAt"`
-	UpdatedAt     time.Time `json:"updatedAt"`
+	ID             string          `json:"id"`
+	ParentID       *string         `json:"parentId"`
+	Name           string          `json:"name"`
+	Color          string          `json:"color"`
+	FileCount      int             `json:"fileCount"`
+	TotalFiles     int             `json:"totalFiles"`
+	TotalBytes     int64           `json:"totalBytes"`
+	DirectFiles    int             `json:"directFiles"`
+	SubfolderCount int             `json:"subfolderCount"`
+	DriveFolderID  string          `json:"driveFolderId,omitempty"`
+	AccountIDs     []string        `json:"accountIds"`
+	AccountColors  []string        `json:"accountColors"`
+	Accounts       []FolderAccount `json:"accounts,omitempty"`
+	CreatedAt      time.Time       `json:"createdAt"`
+	UpdatedAt      time.Time       `json:"updatedAt"`
+}
+
+type FolderMapping struct {
+	FolderID      string
+	AccountID     string
+	DriveFolderID string
+}
+
+type IndexFileRow struct {
+	RowID       int64
+	ID          string
+	AccountID   string
+	FolderID    string
+	Name        string
+	MimeType    string
+	SizeBytes   int64
+	Trashed     bool
+	CreatedUnix int64
 }
 
 type FileInput struct {
@@ -157,6 +191,8 @@ type FileFilter struct {
 	AllLevels bool
 	Kind      string
 	Trashed   bool
+	Limit     int
+	Offset    int
 }
 
 type ActivityLog struct {
@@ -165,6 +201,16 @@ type ActivityLog struct {
 	Detail       string    `json:"detail"`
 	AccountEmail string    `json:"accountEmail"`
 	CreatedAt    time.Time `json:"createdAt"`
+}
+
+type SystemSettings struct {
+	AutoSyncEnabled     bool       `json:"autoSyncEnabled"`
+	AutoSyncIntervalMin int        `json:"autoSyncIntervalMinutes"`
+	AutoUpdateEnabled   bool       `json:"autoUpdateEnabled"`
+	LastAutoSyncAt      *time.Time `json:"lastAutoSyncAt,omitempty"`
+	LastUpdateCheckAt   *time.Time `json:"lastUpdateCheckAt,omitempty"`
+	LatestSeenVersion   string     `json:"latestSeenVersion,omitempty"`
+	UpdatedAt           *time.Time `json:"updatedAt,omitempty"`
 }
 
 func newID() string {
@@ -422,10 +468,9 @@ SELECT
 	a.access_token_enc, a.refresh_token_enc, a.token_expiry, a.root_folder_id,
 	a.total_bytes, a.used_bytes, a.trash_bytes, a.scope_mode, a.status, a.last_error,
 	a.last_synced_at, a.sort_priority, a.created_at,
-	COUNT(f.id) AS managed_files,
-	COALESCE(SUM(CASE WHEN f.trashed = 0 THEN f.size_bytes ELSE 0 END), 0) AS managed_bytes
+	0 AS managed_files,
+	0 AS managed_bytes
 FROM drive_accounts a
-LEFT JOIN files f ON f.account_id = a.id AND f.trashed = 0
 `
 
 func scanDriveAccount(scanner interface{ Scan(dest ...any) error }) (DriveAccount, error) {
@@ -462,7 +507,7 @@ func scanDriveAccount(scanner interface{ Scan(dest ...any) error }) (DriveAccoun
 }
 
 func (s *Store) GetDriveAccount(ctx context.Context, id string) (*DriveAccount, error) {
-	row := s.db.QueryRowContext(ctx, selectAccountSQL+` WHERE a.id = ? GROUP BY a.id`, id)
+	row := s.db.QueryRowContext(ctx, selectAccountSQL+` WHERE a.id = ?`, id)
 	acc, err := scanDriveAccount(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
@@ -474,7 +519,7 @@ func (s *Store) GetDriveAccount(ctx context.Context, id string) (*DriveAccount, 
 }
 
 func (s *Store) ListDriveAccounts(ctx context.Context) ([]DriveAccount, error) {
-	rows, err := s.db.QueryContext(ctx, selectAccountSQL+` GROUP BY a.id ORDER BY a.sort_priority ASC, a.created_at ASC`)
+	rows, err := s.db.QueryContext(ctx, selectAccountSQL+` ORDER BY a.sort_priority ASC, a.created_at ASC`)
 	if err != nil {
 		return nil, err
 	}
@@ -1130,6 +1175,12 @@ func (s *Store) ListFiles(ctx context.Context, filter FileFilter) ([]FileView, e
 	}
 
 	sqlQuery := selectFileViewSQL + ` WHERE ` + strings.Join(clauses, " AND ") + ` ORDER BY f.created_at DESC`
+	if filter.Limit > 0 {
+		sqlQuery += fmt.Sprintf(" LIMIT %d", filter.Limit)
+		if filter.Offset > 0 {
+			sqlQuery += fmt.Sprintf(" OFFSET %d", filter.Offset)
+		}
+	}
 	rows, err := s.db.QueryContext(ctx, sqlQuery, args...)
 	if err != nil {
 		return nil, err
@@ -1233,10 +1284,306 @@ func (s *Store) ReconcileAccountSyncedFiles(ctx context.Context, accountID strin
 	rows.Close()
 
 	now := fmtTime(time.Now().UTC())
-	for _, id := range missing {
-		_, _ = s.db.ExecContext(ctx, `UPDATE files SET trashed = 1, trashed_at = ?, updated_at = ? WHERE id = ?`, now, now, id)
+	const batchSize = 2000
+	for start := 0; start < len(missing); start += batchSize {
+		end := start + batchSize
+		if end > len(missing) {
+			end = len(missing)
+		}
+		tx, txErr := s.db.BeginTx(ctx, nil)
+		if txErr != nil {
+			return 0, txErr
+		}
+		stmt, prepErr := tx.PrepareContext(ctx, `UPDATE files SET trashed = 1, trashed_at = ?, updated_at = ? WHERE id = ?`)
+		if prepErr != nil {
+			_ = tx.Rollback()
+			return 0, prepErr
+		}
+		for _, id := range missing[start:end] {
+			_, _ = stmt.ExecContext(ctx, now, now, id)
+		}
+		_ = stmt.Close()
+		if err := tx.Commit(); err != nil {
+			return 0, err
+		}
 	}
 	return len(missing), nil
+}
+
+// ListRawFolders loads all folders without expensive per-folder file subqueries (used by the in-memory tree/fzf index).
+func (s *Store) ListRawFolders(ctx context.Context) ([]Folder, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id, parent_id, name, color, created_at, updated_at FROM folders ORDER BY name COLLATE NOCASE ASC`,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := []Folder{}
+	for rows.Next() {
+		var f Folder
+		var parent sql.NullString
+		var created, updated string
+		if err := rows.Scan(&f.ID, &parent, &f.Name, &f.Color, &created, &updated); err != nil {
+			return nil, err
+		}
+		if parent.Valid && parent.String != "" {
+			v := parent.String
+			f.ParentID = &v
+		}
+		f.AccountIDs = []string{}
+		f.AccountColors = []string{}
+		f.CreatedAt = parseTime(created)
+		f.UpdatedAt = parseTime(updated)
+		out = append(out, f)
+	}
+	return out, rows.Err()
+}
+
+// ListAllFolderMappings loads all Drive folder mappings in a single sequential scan.
+func (s *Store) ListAllFolderMappings(ctx context.Context) ([]FolderMapping, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT folder_id, account_id, drive_folder_id FROM folder_drive_mappings`,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []FolderMapping
+	for rows.Next() {
+		var m FolderMapping
+		if err := rows.Scan(&m.FolderID, &m.AccountID, &m.DriveFolderID); err != nil {
+			return nil, err
+		}
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
+// fastParseUnix parses RFC3339 UTC strings ("2026-12-15T11:20:00...") without allocation.
+func fastParseUnix(s string) int64 {
+	if len(s) >= 19 && s[4] == '-' && s[7] == '-' && s[10] == 'T' && s[13] == ':' && s[16] == ':' {
+		y := int(s[0]-'0')*1000 + int(s[1]-'0')*100 + int(s[2]-'0')*10 + int(s[3]-'0')
+		mo := int(s[5]-'0')*10 + int(s[6]-'0')
+		d := int(s[8]-'0')*10 + int(s[9]-'0')
+		hh := int(s[11]-'0')*10 + int(s[12]-'0')
+		mm := int(s[14]-'0')*10 + int(s[15]-'0')
+		ss := int(s[17]-'0')*10 + int(s[18]-'0')
+		if y >= 1970 && mo >= 1 && mo <= 12 && d >= 1 && d <= 31 {
+			return time.Date(y, time.Month(mo), d, hh, mm, ss, 0, time.UTC).Unix()
+		}
+	}
+	return parseTime(s).Unix()
+}
+
+// StreamIndexFiles sequentially scans compact file metadata for the in-memory fzf & tree index.
+func (s *Store) StreamIndexFiles(ctx context.Context, fn func(IndexFileRow) error) error {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT rowid, account_id, COALESCE(folder_id, ''), name, mime_type, size_bytes, trashed, created_at FROM files`,
+	)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var r IndexFileRow
+		var trashedInt int
+		var createdStr string
+		if err := rows.Scan(&r.RowID, &r.AccountID, &r.FolderID, &r.Name, &r.MimeType, &r.SizeBytes, &trashedInt, &createdStr); err != nil {
+			return err
+		}
+		r.Trashed = trashedInt != 0
+		r.CreatedUnix = fastParseUnix(createdStr)
+		if err := fn(r); err != nil {
+			return err
+		}
+	}
+	return rows.Err()
+}
+
+// GetIndexFileByID returns the compact index row (including SQLite rowid) for a single file ID.
+func (s *Store) GetIndexFileByID(ctx context.Context, id string) (IndexFileRow, error) {
+	var r IndexFileRow
+	var trashedInt int
+	var createdStr string
+	err := s.db.QueryRowContext(ctx,
+		`SELECT rowid, id, account_id, COALESCE(folder_id, ''), name, mime_type, size_bytes, trashed, created_at FROM files WHERE id = ?`,
+		id,
+	).Scan(&r.RowID, &r.ID, &r.AccountID, &r.FolderID, &r.Name, &r.MimeType, &r.SizeBytes, &trashedInt, &createdStr)
+	if errors.Is(err, sql.ErrNoRows) {
+		return r, ErrNotFound
+	}
+	if err != nil {
+		return r, err
+	}
+	r.Trashed = trashedInt != 0
+	r.CreatedUnix = fastParseUnix(createdStr)
+	return r, nil
+}
+
+// GetFilesByRowIDs fetches full FileView records for a bounded slice of SQLite rowids, preserving the exact input order.
+func (s *Store) GetFilesByRowIDs(ctx context.Context, rowIDs []int64) ([]FileView, error) {
+	if len(rowIDs) == 0 {
+		return []FileView{}, nil
+	}
+	placeholders := make([]string, len(rowIDs))
+	args := make([]any, len(rowIDs))
+	for i, rid := range rowIDs {
+		placeholders[i] = "?"
+		args[i] = rid
+	}
+
+	q := `
+SELECT
+	f.rowid,
+	f.id, f.account_id, a.email, a.alias, a.color,
+	f.folder_id, COALESCE(fo.name, ''),
+	f.drive_file_id, f.name, f.mime_type, f.size_bytes, f.checksum, f.web_view_link,
+	COALESCE(f.origin, 'tessera'),
+	f.trashed, f.trashed_at, f.created_at, f.updated_at
+FROM files f
+JOIN drive_accounts a ON a.id = f.account_id
+LEFT JOIN folders fo ON fo.id = f.folder_id
+WHERE f.rowid IN (` + strings.Join(placeholders, ",") + `)`
+
+	rows, err := s.db.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	byRowID := make(map[int64]FileView, len(rowIDs))
+	for rows.Next() {
+		var rid int64
+		var fv FileView
+		var folderID, trashedAt sql.NullString
+		var trashedInt int
+		var createdStr, updatedStr string
+		if err := rows.Scan(
+			&rid,
+			&fv.ID, &fv.AccountID, &fv.AccountEmail, &fv.AccountAlias, &fv.AccountColor,
+			&folderID, &fv.FolderName,
+			&fv.DriveFileID, &fv.Name, &fv.MimeType, &fv.SizeBytes, &fv.Checksum, &fv.WebViewLink,
+			&fv.Origin,
+			&trashedInt, &trashedAt, &createdStr, &updatedStr,
+		); err != nil {
+			return nil, err
+		}
+		if folderID.Valid && folderID.String != "" {
+			v := folderID.String
+			fv.FolderID = &v
+		}
+		fv.Trashed = trashedInt != 0
+		if trashedAt.Valid && trashedAt.String != "" {
+			ts := parseTime(trashedAt.String)
+			fv.TrashedAt = &ts
+		}
+		fv.CreatedAt = parseTime(createdStr)
+		fv.UpdatedAt = parseTime(updatedStr)
+		byRowID[rid] = fv
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	out := make([]FileView, 0, len(rowIDs))
+	for _, rid := range rowIDs {
+		if fv, ok := byRowID[rid]; ok {
+			out = append(out, fv)
+		}
+	}
+	return out, nil
+}
+
+// BatchUpsertFiles upserts files in chunked prepared SQLite transactions so syncing 100k-1M+ files completes in seconds
+// without starving concurrent readers.
+func (s *Store) BatchUpsertFiles(ctx context.Context, inputs []FileInput, chunkSize int, onProgress func(done, total int)) error {
+	if len(inputs) == 0 {
+		return nil
+	}
+	if chunkSize <= 0 {
+		chunkSize = 5000
+	}
+	prefixTok, err := crypto.RandomToken(8)
+	if err != nil {
+		prefixTok = fmt.Sprintf("b%d", time.Now().UnixNano())
+	}
+	now := fmtTime(time.Now().UTC())
+	total := len(inputs)
+
+	const upsertSQL = `
+INSERT INTO files (
+	id, account_id, folder_id, drive_file_id, name, mime_type, size_bytes,
+	checksum, web_view_link, origin, trashed, created_at, updated_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+ON CONFLICT(account_id, drive_file_id) DO UPDATE SET
+	folder_id = excluded.folder_id,
+	name = excluded.name,
+	mime_type = excluded.mime_type,
+	size_bytes = excluded.size_bytes,
+	checksum = excluded.checksum,
+	web_view_link = excluded.web_view_link,
+	origin = CASE WHEN files.origin = 'tessera' THEN 'tessera' ELSE excluded.origin END,
+	trashed = 0,
+	trashed_at = NULL,
+	updated_at = excluded.updated_at`
+
+	for start := 0; start < total; start += chunkSize {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		end := start + chunkSize
+		if end > total {
+			end = total
+		}
+
+		tx, err := s.db.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		stmt, err := tx.PrepareContext(ctx, upsertSQL)
+		if err != nil {
+			_ = tx.Rollback()
+			return err
+		}
+
+		for i := start; i < end; i++ {
+			in := inputs[i]
+			id := fmt.Sprintf("%s_%x", prefixTok, i)
+			createdStr := now
+			if in.CreatedAt != nil && !in.CreatedAt.IsZero() {
+				createdStr = fmtTime(*in.CreatedAt)
+			}
+			origin := in.Origin
+			if origin != "existing" {
+				origin = "tessera"
+			}
+			var folder sql.NullString
+			if in.FolderID != nil && *in.FolderID != "" {
+				folder = sql.NullString{String: *in.FolderID, Valid: true}
+			}
+			if _, err := stmt.ExecContext(
+				ctx,
+				id, in.AccountID, folder, in.DriveFileID, in.Name, in.MimeType, in.SizeBytes,
+				in.Checksum, in.WebViewLink, origin, createdStr, now,
+			); err != nil {
+				_ = stmt.Close()
+				_ = tx.Rollback()
+				return err
+			}
+		}
+		_ = stmt.Close()
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+		if onProgress != nil {
+			onProgress(end, total)
+		}
+	}
+	return nil
 }
 
 // --- Activity Logs ---
@@ -1273,4 +1620,115 @@ func (s *Store) ListActivityLogs(ctx context.Context, limit int) ([]ActivityLog,
 		out = append(out, l)
 	}
 	return out, rows.Err()
+}
+
+// --- System Settings (Auto-Sync & Background Auto-Update) ---
+
+func DefaultSystemSettings() SystemSettings {
+	return SystemSettings{
+		AutoSyncEnabled:     true,
+		AutoSyncIntervalMin: 60, // Every 1 hour by default
+		AutoUpdateEnabled:   true,
+	}
+}
+
+func (s *Store) GetSystemSettings(ctx context.Context) (SystemSettings, error) {
+	cfg := DefaultSystemSettings()
+	var syncEn, intervalMin, updateEn int
+	var lastSync, lastCheck, latestVer, updatedStr sql.NullString
+
+	err := s.db.QueryRowContext(ctx,
+		`SELECT auto_sync_enabled, auto_sync_interval_min, auto_update_enabled,
+		        last_auto_sync_at, last_update_check_at, latest_seen_version, updated_at
+		 FROM system_settings WHERE id = 1`,
+	).Scan(&syncEn, &intervalMin, &updateEn, &lastSync, &lastCheck, &latestVer, &updatedStr)
+	if errors.Is(err, sql.ErrNoRows) {
+		return cfg, nil
+	}
+	if err != nil {
+		return cfg, err
+	}
+
+	cfg.AutoSyncEnabled = syncEn != 0
+	if intervalMin >= 5 {
+		cfg.AutoSyncIntervalMin = intervalMin
+	}
+	cfg.AutoUpdateEnabled = updateEn != 0
+	if lastSync.Valid && lastSync.String != "" {
+		t := parseTime(lastSync.String)
+		cfg.LastAutoSyncAt = &t
+	}
+	if lastCheck.Valid && lastCheck.String != "" {
+		t := parseTime(lastCheck.String)
+		cfg.LastUpdateCheckAt = &t
+	}
+	if latestVer.Valid {
+		cfg.LatestSeenVersion = latestVer.String
+	}
+	if updatedStr.Valid && updatedStr.String != "" {
+		t := parseTime(updatedStr.String)
+		cfg.UpdatedAt = &t
+	}
+	return cfg, nil
+}
+
+func (s *Store) SaveSystemSettings(ctx context.Context, autoSyncEnabled bool, intervalMin int, autoUpdateEnabled bool) (SystemSettings, error) {
+	if intervalMin < 5 {
+		intervalMin = 60
+	}
+	if intervalMin > 10080 {
+		intervalMin = 10080 // 7 days max
+	}
+	now := fmtTime(time.Now().UTC())
+	syncInt := 0
+	if autoSyncEnabled {
+		syncInt = 1
+	}
+	updInt := 0
+	if autoUpdateEnabled {
+		updInt = 1
+	}
+
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO system_settings (
+			id, auto_sync_enabled, auto_sync_interval_min, auto_update_enabled, updated_at
+		) VALUES (1, ?, ?, ?, ?)
+		ON CONFLICT(id) DO UPDATE SET
+			auto_sync_enabled = excluded.auto_sync_enabled,
+			auto_sync_interval_min = excluded.auto_sync_interval_min,
+			auto_update_enabled = excluded.auto_update_enabled,
+			updated_at = excluded.updated_at`,
+		syncInt, intervalMin, updInt, now,
+	)
+	if err != nil {
+		return SystemSettings{}, err
+	}
+	return s.GetSystemSettings(ctx)
+}
+
+func (s *Store) RecordAutoSyncRun(ctx context.Context, ranAt time.Time) error {
+	ts := fmtTime(ranAt)
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO system_settings (
+			id, auto_sync_enabled, auto_sync_interval_min, auto_update_enabled, last_auto_sync_at, updated_at
+		) VALUES (1, 1, 60, 1, ?, ?)
+		ON CONFLICT(id) DO UPDATE SET
+			last_auto_sync_at = excluded.last_auto_sync_at`,
+		ts, ts,
+	)
+	return err
+}
+
+func (s *Store) RecordUpdateCheck(ctx context.Context, checkedAt time.Time, latestVersion string) error {
+	ts := fmtTime(checkedAt)
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO system_settings (
+			id, auto_sync_enabled, auto_sync_interval_min, auto_update_enabled, last_update_check_at, latest_seen_version, updated_at
+		) VALUES (1, 1, 60, 1, ?, ?, ?)
+		ON CONFLICT(id) DO UPDATE SET
+			last_update_check_at = excluded.last_update_check_at,
+			latest_seen_version = CASE WHEN excluded.latest_seen_version != '' THEN excluded.latest_seen_version ELSE system_settings.latest_seen_version END`,
+		ts, latestVersion, ts,
+	)
+	return err
 }

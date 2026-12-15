@@ -177,6 +177,17 @@ CREATE TABLE IF NOT EXISTS activity_logs (
 	account_email TEXT NOT NULL DEFAULT '',
 	created_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS system_settings (
+	id INTEGER PRIMARY KEY CHECK (id = 1),
+	auto_sync_enabled INTEGER NOT NULL DEFAULT 1,
+	auto_sync_interval_min INTEGER NOT NULL DEFAULT 60,
+	auto_update_enabled INTEGER NOT NULL DEFAULT 1,
+	last_auto_sync_at TEXT,
+	last_update_check_at TEXT,
+	latest_seen_version TEXT NOT NULL DEFAULT '',
+	updated_at TEXT NOT NULL
+);
 `
 	_, err := s.db.Exec(schema)
 	if err != nil {

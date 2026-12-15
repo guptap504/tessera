@@ -1,7 +1,14 @@
 <script lang="ts">
   import { onMount } from 'svelte'
-  import { apiRequest, formatBytes, TILE_COLORS } from '../api'
-  import type { DriveAccount, MeshStatus, OAuthConfigView, RoutingPolicy } from '../types'
+  import { apiRequest, formatBytes, formatShortDate, TILE_COLORS } from '../api'
+  import type {
+    DriveAccount,
+    MeshStatus,
+    OAuthConfigView,
+    RoutingPolicy,
+    SystemSettingsView,
+    UpdateStatusView,
+  } from '../types'
 
   let {
     initialTab = 'drives',
@@ -12,19 +19,45 @@
     onClose,
     onRefreshAll,
   }: {
-    initialTab?: 'drives' | 'routing' | 'oauth' | 'tailscale'
+    initialTab?: 'drives' | 'routing' | 'sync' | 'oauth' | 'tailscale'
     accounts: DriveAccount[]
     routingPolicy: RoutingPolicy
     tailscale: MeshStatus
-    onTabChange?: (tab: 'drives' | 'routing' | 'oauth' | 'tailscale') => void
+    onTabChange?: (tab: 'drives' | 'routing' | 'sync' | 'oauth' | 'tailscale') => void
     onClose: () => void
     onRefreshAll: () => Promise<void>
   } = $props()
 
-  let activeTab = $state<'drives' | 'routing'>('drives')
+  let activeTab = $state<'drives' | 'routing' | 'sync'>('drives')
   let notice = $state('')
   let errMsg = $state('')
   let busy = $state(false)
+
+  // System Auto-Sync & Background Auto-Update state
+  let sysLoaded = $state(false)
+  let autoSyncEnabled = $state(true)
+  let autoSyncIntervalMin = $state(60)
+  let autoUpdateEnabled = $state(true)
+  let lastAutoSyncAt = $state<string | undefined>(undefined)
+  let nextAutoSyncAt = $state<string | undefined>(undefined)
+  let updateStatus = $state<UpdateStatusView>({
+    currentVersion: 'dev',
+    updateAvailable: false,
+    isDevBuild: true,
+    checking: false,
+    updating: false,
+  })
+  let updateWatchActive = $state(false)
+
+  const SYNC_INTERVAL_OPTIONS = [
+    { value: 15, label: 'Every 15 minutes' },
+    { value: 30, label: 'Every 30 minutes' },
+    { value: 60, label: 'Every hour (Recommended)' },
+    { value: 180, label: 'Every 3 hours' },
+    { value: 360, label: 'Every 6 hours' },
+    { value: 720, label: 'Every 12 hours' },
+    { value: 1440, label: 'Once a day' },
+  ]
 
   // Advanced / OAuth state (hidden inside disclosure unless unconfigured)
   let oauthLoaded = $state(false)
@@ -50,7 +83,9 @@
   let orderedIds = $state<string[]>([])
 
   $effect(() => {
-    activeTab = initialTab === 'routing' ? 'routing' : 'drives'
+    if (initialTab === 'routing') activeTab = 'routing'
+    else if (initialTab === 'sync') activeTab = 'sync'
+    else activeTab = 'drives'
   })
 
   $effect(() => {
@@ -66,12 +101,157 @@
     }
   })
 
-  function selectTab(tab: 'drives' | 'routing') {
+  function selectTab(tab: 'drives' | 'routing' | 'sync') {
     activeTab = tab
     onTabChange?.(tab)
   }
 
+  function applySystemPayload(res: { settings?: SystemSettingsView; update?: UpdateStatusView }) {
+    if (res.settings) {
+      autoSyncEnabled = res.settings.autoSyncEnabled
+      autoSyncIntervalMin = res.settings.autoSyncIntervalMinutes || 60
+      autoUpdateEnabled = res.settings.autoUpdateEnabled
+      lastAutoSyncAt = res.settings.lastAutoSyncAt
+      nextAutoSyncAt = res.settings.nextAutoSyncAt
+      sysLoaded = true
+    }
+    if (res.update) {
+      updateStatus = res.update
+      if (res.update.updating) {
+        updateWatchActive = true
+      }
+    }
+  }
+
+  async function loadSystemSettings() {
+    try {
+      const res = await apiRequest<{ settings: SystemSettingsView; update: UpdateStatusView }>(
+        '/api/system/settings'
+      )
+      applySystemPayload(res)
+    } catch {
+      // ignore initial load error
+    }
+  }
+
+  async function saveSystemPrefs(nextSyncEn: boolean, nextIntervalMin: number, nextUpdateEn: boolean) {
+    autoSyncEnabled = nextSyncEn
+    autoSyncIntervalMin = nextIntervalMin
+    autoUpdateEnabled = nextUpdateEn
+    busy = true
+    errMsg = ''
+    try {
+      const res = await apiRequest<{ settings: SystemSettingsView; update: UpdateStatusView }>(
+        '/api/system/settings',
+        {
+          method: 'PUT',
+          body: JSON.stringify({
+            autoSyncEnabled: nextSyncEn,
+            autoSyncIntervalMinutes: nextIntervalMin,
+            autoUpdateEnabled: nextUpdateEn,
+          }),
+        }
+      )
+      applySystemPayload(res)
+      flashNotice('Saved sync & update settings.')
+    } catch (err: any) {
+      errMsg = err.message
+    } finally {
+      busy = false
+    }
+  }
+
+  async function checkUpdatesNow() {
+    busy = true
+    errMsg = ''
+    try {
+      const res = await apiRequest<{ settings?: SystemSettingsView; update: UpdateStatusView }>(
+        '/api/system/update/check',
+        { method: 'POST' }
+      )
+      applySystemPayload(res)
+      if (res.update.updateAvailable) {
+        if (autoUpdateEnabled) {
+          updateWatchActive = true
+          flashNotice(`Found ${res.update.latestVersion} — installing in background…`)
+        } else {
+          flashNotice(`New release ${res.update.latestVersion} is available!`)
+        }
+      } else {
+        flashNotice('You are running the latest version.')
+      }
+    } catch (err: any) {
+      errMsg = err.message
+    } finally {
+      busy = false
+    }
+  }
+
+  async function installUpdateNow() {
+    busy = true
+    errMsg = ''
+    try {
+      const startVer = updateStatus.currentVersion
+      const res = await apiRequest<{ update: UpdateStatusView }>('/api/system/update/apply', {
+        method: 'POST',
+      })
+      if (res.update) updateStatus = res.update
+      updateWatchActive = true
+      watchForRestart(startVer)
+    } catch (err: any) {
+      errMsg = err.message
+    } finally {
+      busy = false
+    }
+  }
+
+  function watchForRestart(previousVersion: string) {
+    let ticks = 0
+    const timer = setInterval(async () => {
+      ticks++
+      if (ticks > 90) {
+        clearInterval(timer)
+        updateWatchActive = false
+        return
+      }
+      try {
+        const health = await apiRequest<{ status: string; version?: string }>('/api/health')
+        if (health.version && health.version !== previousVersion) {
+          clearInterval(timer)
+          flashNotice(`Updated to ${health.version}! Reloading…`)
+          setTimeout(() => window.location.reload(), 700)
+          return
+        }
+        const res = await apiRequest<{ settings: SystemSettingsView; update: UpdateStatusView }>(
+          '/api/system/settings'
+        )
+        applySystemPayload(res)
+        if (!res.update.updating && res.update.lastError) {
+          clearInterval(timer)
+          updateWatchActive = false
+          errMsg = res.update.lastError
+        }
+      } catch {
+        // Server may be mid-restart via syscall.Exec; keep polling until it comes right back
+      }
+    }, 1200)
+  }
+
+  function formatRelativeCountdown(iso?: string): string {
+    if (!iso) return ''
+    const diffMs = new Date(iso).getTime() - Date.now()
+    if (!Number.isFinite(diffMs)) return ''
+    if (diffMs <= 60_000) return 'in less than a minute'
+    const mins = Math.round(diffMs / 60_000)
+    if (mins < 60) return `in ${mins} min`
+    const hrs = Math.floor(mins / 60)
+    const rem = mins % 60
+    return rem > 0 ? `in ${hrs}h ${rem}m` : `in ${hrs} ${hrs === 1 ? 'hour' : 'hours'}`
+  }
+
   onMount(() => {
+    void loadSystemSettings()
+
     apiRequest<OAuthConfigView>('/api/oauth/config')
       .then((cfg) => {
         oauthConfigured = cfg.configured
@@ -136,7 +316,7 @@
       manualCallbackUrl = ''
       showManualCallback = false
       await onRefreshAll()
-      flashNotice('Google account connected!')
+      flashNotice('Google account connected — syncing files in the background!')
     } catch (err: any) {
       errMsg = err.message
     } finally {
@@ -174,7 +354,7 @@
     try {
       await apiRequest(`/api/accounts/${id}/sync`, { method: 'POST' })
       await onRefreshAll()
-      flashNotice('Files refreshed from Google Drive.')
+      flashNotice('Syncing files from Google Drive in the background…')
     } catch (err: any) {
       errMsg = err.message
     } finally {
@@ -279,7 +459,7 @@
 <div class="modal-backdrop" onclick={onClose}>
   <div class="modal-card" onclick={(e) => e.stopPropagation()}>
     <header class="settings-header">
-      <h2>Google Accounts</h2>
+      <h2>Settings & Accounts</h2>
       <button class="btn btn-sm btn-ghost" onclick={onClose} aria-label="Close">✕</button>
     </header>
 
@@ -289,6 +469,12 @@
       </button>
       <button class:active={activeTab === 'routing'} onclick={() => selectTab('routing')}>
         Upload Settings
+      </button>
+      <button class:active={activeTab === 'sync'} onclick={() => selectTab('sync')}>
+        Sync & Updates
+        {#if updateStatus.updateAvailable}
+          <span class="upd-dot" title="Update available"></span>
+        {/if}
       </button>
     </nav>
 
@@ -339,9 +525,20 @@
                   <div class="acc-identity">
                     <span class="big-swatch" style="background: {acc.color};"></span>
                     <div class="acc-texts">
-                      <strong>{acc.email}</strong>
+                      <div class="acc-title-row">
+                        <strong>{acc.email}</strong>
+                        {#if acc.syncing}
+                          <span class="sync-pill">
+                            <span class="mini-spin" aria-hidden="true"></span>
+                            Syncing
+                          </span>
+                        {/if}
+                      </div>
                       {#if acc.alias && acc.alias !== acc.email && acc.alias !== acc.displayName}
                         <div class="acc-email">{acc.alias}</div>
+                      {/if}
+                      {#if acc.syncing && acc.syncStage}
+                        <div class="acc-sync-stage">{acc.syncStage}</div>
                       {/if}
                     </div>
                   </div>
@@ -355,8 +552,12 @@
                     <button class="btn btn-sm" onclick={() => beginEditAccount(acc)} disabled={busy}>
                       Rename
                     </button>
-                    <button class="btn btn-sm" onclick={() => syncSingleAccount(acc.id)} disabled={busy}>
-                      Refresh
+                    <button
+                      class="btn btn-sm"
+                      onclick={() => syncSingleAccount(acc.id)}
+                      disabled={busy || Boolean(acc.syncing)}
+                    >
+                      {acc.syncing ? 'Syncing…' : 'Refresh'}
                     </button>
                     <button class="btn btn-sm btn-danger" onclick={() => disconnectAccount(acc)} disabled={busy}>
                       Remove
@@ -403,6 +604,163 @@
             {/each}
           {/if}
         </div>
+
+      {:else if activeTab === 'sync'}
+        <!-- Automatic Google Drive Sync Card -->
+        <section class="pref-card">
+          <div class="pref-row">
+            <div class="pref-copy">
+              <strong>Automatic Google Drive Sync</strong>
+              <p class="subtext">
+                Periodically refreshes folders, files, and free space across all connected Google accounts.
+              </p>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={autoSyncEnabled}
+              aria-label="Toggle automatic Google Drive sync"
+              class="switch-btn"
+              class:on={autoSyncEnabled}
+              disabled={busy || !sysLoaded}
+              onclick={() => saveSystemPrefs(!autoSyncEnabled, autoSyncIntervalMin, autoUpdateEnabled)}
+            >
+              <span class="switch-knob"></span>
+            </button>
+          </div>
+
+          {#if autoSyncEnabled}
+            <div class="pref-subrow">
+              <label class="freq-label" for="sync-interval-select">Sync every</label>
+              <select
+                id="sync-interval-select"
+                class="input freq-select"
+                value={autoSyncIntervalMin}
+                disabled={busy}
+                onchange={(e) => {
+                  const v = Number((e.currentTarget as HTMLSelectElement).value) || 60
+                  void saveSystemPrefs(true, v, autoUpdateEnabled)
+                }}
+              >
+                {#each SYNC_INTERVAL_OPTIONS as opt (opt.value)}
+                  <option value={opt.value}>{opt.label}</option>
+                {/each}
+                {#if !SYNC_INTERVAL_OPTIONS.some((o) => o.value === autoSyncIntervalMin)}
+                  <option value={autoSyncIntervalMin}>Every {autoSyncIntervalMin} minutes</option>
+                {/if}
+              </select>
+            </div>
+          {/if}
+
+          <div class="pref-meta">
+            {#if autoSyncEnabled}
+              {#if nextAutoSyncAt}
+                <span>Next automatic sync {formatRelativeCountdown(nextAutoSyncAt)}</span>
+              {:else}
+                <span>Scheduled every {autoSyncIntervalMin} minutes</span>
+              {/if}
+              {#if lastAutoSyncAt}
+                <span>· Last auto-sync: {formatShortDate(lastAutoSyncAt)}</span>
+              {/if}
+            {:else}
+              <span>Automatic sync is disabled. Tap <strong>↻ Refresh</strong> anytime to sync manually.</span>
+            {/if}
+          </div>
+        </section>
+
+        <!-- GitHub Releases Background Auto-Update Card -->
+        <section class="pref-card">
+          <div class="pref-row">
+            <div class="pref-copy">
+              <strong>Automatic App Updates</strong>
+              <p class="subtext">
+                Checks GitHub Releases and installs checksum-verified updates automatically in the background while idle.
+              </p>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={autoUpdateEnabled}
+              aria-label="Toggle automatic background app updates"
+              class="switch-btn"
+              class:on={autoUpdateEnabled}
+              disabled={busy || !sysLoaded}
+              onclick={() => saveSystemPrefs(autoSyncEnabled, autoSyncIntervalMin, !autoUpdateEnabled)}
+            >
+              <span class="switch-knob"></span>
+            </button>
+          </div>
+
+          <div class="version-grid">
+            <div>
+              <span class="ver-lbl">Current version</span>
+              <strong class="mono">{updateStatus.currentVersion}</strong>
+            </div>
+            <div>
+              <span class="ver-lbl">Latest GitHub release</span>
+              <div class="ver-val-row">
+                {#if updateStatus.latestVersion}
+                  {#if updateStatus.releaseUrl}
+                    <a
+                      class="mono ver-link"
+                      href={updateStatus.releaseUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                    >
+                      {updateStatus.latestVersion} ↗
+                    </a>
+                  {:else}
+                    <strong class="mono">{updateStatus.latestVersion}</strong>
+                  {/if}
+                  {#if updateStatus.updateAvailable}
+                    <span class="ver-badge avail">Update available</span>
+                  {:else if !updateStatus.isDevBuild}
+                    <span class="ver-badge ok">Up to date</span>
+                  {/if}
+                {:else}
+                  <span class="muted">Not checked yet</span>
+                {/if}
+              </div>
+            </div>
+          </div>
+
+          {#if updateStatus.updating || updateWatchActive}
+            <div class="upd-progress">
+              <span class="mini-spin" aria-hidden="true"></span>
+              <span>{updateStatus.stage || 'Installing update & restarting in background…'}</span>
+            </div>
+          {/if}
+
+          {#if updateStatus.lastError}
+            <div class="acc-err">{updateStatus.lastError}</div>
+          {/if}
+
+          <div class="upd-actions">
+            <span class="pref-meta">
+              {#if updateStatus.lastCheckedAt}
+                Last checked: {formatShortDate(updateStatus.lastCheckedAt)}
+              {:else}
+                Checks GitHub Releases automatically every 6 hours
+              {/if}
+            </span>
+
+            <div class="upd-btns">
+              <button
+                class="btn btn-sm"
+                onclick={checkUpdatesNow}
+                disabled={busy || updateStatus.checking || updateStatus.updating}
+              >
+                {updateStatus.checking ? 'Checking…' : 'Check for Updates'}
+              </button>
+
+              {#if updateStatus.updateAvailable && !updateStatus.updating}
+                <button class="btn btn-sm btn-primary" onclick={installUpdateNow} disabled={busy}>
+                  Install {updateStatus.latestVersion} Now
+                </button>
+              {/if}
+            </div>
+          </div>
+        </section>
 
       {:else}
         <p class="subtext">When you upload new files, choose how an account is picked automatically:</p>
@@ -535,6 +893,11 @@
     gap: 6px;
     padding: 0 20px;
     border-bottom: 1px solid var(--border-subtle);
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .tab-bar::-webkit-scrollbar {
+    display: none;
   }
 
   .tab-bar button {
@@ -546,10 +909,191 @@
     font-size: 14px;
     color: var(--ink-secondary);
     cursor: pointer;
+    white-space: nowrap;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
   }
   .tab-bar button.active {
     color: var(--ink-primary);
     border-bottom-color: var(--accent-terra);
+  }
+
+  .upd-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--accent-terra);
+    display: inline-block;
+  }
+
+  .pref-card {
+    padding: 16px;
+    border-radius: var(--radius-md);
+    background: #121513;
+    border: 1px solid var(--border-subtle);
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+
+  .pref-row {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: 14px;
+  }
+
+  .pref-copy {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    min-width: 0;
+  }
+
+  .switch-btn {
+    width: 48px;
+    height: 28px;
+    border-radius: 999px;
+    border: 1px solid var(--border-strong);
+    background: #1c211e;
+    padding: 2px;
+    cursor: pointer;
+    flex-shrink: 0;
+    display: inline-flex;
+    align-items: center;
+    transition: background 0.16s ease, border-color 0.16s ease;
+  }
+  .switch-btn.on {
+    background: var(--accent-terra);
+    border-color: var(--accent-terra);
+  }
+  .switch-btn:disabled {
+    opacity: 0.55;
+    cursor: not-allowed;
+  }
+
+  .switch-knob {
+    width: 22px;
+    height: 22px;
+    border-radius: 50%;
+    background: #f4f0e6;
+    transform: translateX(0);
+    transition: transform 0.16s ease;
+  }
+  .switch-btn.on .switch-knob {
+    transform: translateX(20px);
+  }
+
+  .pref-subrow {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    padding-top: 10px;
+    border-top: 1px solid var(--border-subtle);
+  }
+
+  .freq-label {
+    font-size: 13.5px;
+    font-weight: 600;
+    color: var(--ink-primary);
+  }
+
+  .freq-select {
+    max-width: 240px;
+    min-height: 38px;
+  }
+
+  .pref-meta {
+    font-size: 12.5px;
+    color: var(--ink-muted);
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .version-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+    gap: 12px;
+    padding: 12px;
+    border-radius: var(--radius-sm);
+    background: #0d100e;
+    border: 1px solid var(--border-subtle);
+  }
+
+  .ver-lbl {
+    display: block;
+    font-size: 11.5px;
+    color: var(--ink-muted);
+    margin-bottom: 3px;
+  }
+
+  .ver-val-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .ver-link {
+    color: var(--ink-primary);
+    font-weight: 700;
+    text-decoration: none;
+  }
+  .ver-link:hover {
+    text-decoration: underline;
+  }
+
+  .ver-badge {
+    font-size: 11px;
+    font-weight: 600;
+    padding: 2px 7px;
+    border-radius: 999px;
+  }
+  .ver-badge.ok {
+    background: rgba(132, 169, 140, 0.18);
+    color: #b9e6c1;
+    border: 1px solid rgba(132, 169, 140, 0.4);
+  }
+  .ver-badge.avail {
+    background: rgba(230, 175, 46, 0.18);
+    color: #f6df9d;
+    border: 1px solid rgba(230, 175, 46, 0.45);
+  }
+
+  .upd-progress {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    padding: 10px 12px;
+    border-radius: var(--radius-sm);
+    background: rgba(60, 174, 163, 0.14);
+    border: 1px solid rgba(60, 174, 163, 0.35);
+    color: #bdf4ee;
+    font-size: 13px;
+  }
+
+  .upd-actions {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+    padding-top: 4px;
+  }
+
+  .upd-btns {
+    display: flex;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .muted {
+    color: var(--ink-muted);
+    font-size: 13px;
   }
 
   .settings-body {
@@ -664,6 +1208,47 @@
 
   .acc-texts {
     min-width: 0;
+  }
+
+  .acc-title-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .sync-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 11.5px;
+    font-weight: 600;
+    color: #9be8e0;
+    background: rgba(60, 174, 163, 0.16);
+    border: 1px solid rgba(60, 174, 163, 0.4);
+  }
+
+  .mini-spin {
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    border: 1.8px solid rgba(155, 232, 224, 0.3);
+    border-top-color: #9be8e0;
+    animation: spin-acc 0.8s linear infinite;
+  }
+
+  @keyframes spin-acc {
+    to {
+      transform: rotate(360deg);
+    }
+  }
+
+  .acc-sync-stage {
+    margin-top: 2px;
+    font-size: 12.5px;
+    color: #9be8e0;
   }
 
   .acc-email {

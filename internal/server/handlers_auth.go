@@ -30,6 +30,7 @@ func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 		"authenticated":   false,
 		"hasOAuthConfig":  hasOAuth,
 		"hasBuiltinOAuth": hasBuiltin,
+		"version":         s.updater.Status().CurrentVersion,
 		"tailscale":       mesh,
 	}
 
