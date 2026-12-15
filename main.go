@@ -197,6 +197,9 @@ func runServiceCLI(args []string) {
 		}
 		fmt.Println("✓ Tessera background service installed and started!")
 		fmt.Printf("  Binary : %s\n", paths.InstallBinPath)
+		if paths.PathNote != "" {
+			fmt.Printf("  CLI    : %s\n", paths.PathNote)
+		}
 		fmt.Printf("  Data   : %s\n", paths.DataDir)
 		fmt.Printf("  Config : %s\n", paths.ConfigPath)
 		fmt.Printf("  Open   : http://localhost:%s\n", port)

@@ -10,12 +10,15 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 )
 
 const (
-	macLabel        = "io.tessera.drive"
-	linuxUnitName   = "tessera.service"
-	windowsTaskName = "TesseraDrive"
+	macLabel         = "io.tessera.drive"
+	linuxUnitName    = "tessera.service"
+	windowsTaskName  = "TesseraDrive"
+	shellBlockStart  = "# >>> tessera path >>>"
+	shellBlockEnd    = "# <<< tessera path <<<"
 )
 
 // Options configures how Tessera is registered as an OS background service.
@@ -34,6 +37,7 @@ type ResolvedPaths struct {
 	DataDir        string
 	ConfigPath     string
 	LogPath        string
+	PathNote       string
 }
 
 // ResolvePaths determines stable OS-appropriate installation and data directories
@@ -83,14 +87,18 @@ func ResolvePaths(opts Options) (ResolvedPaths, error) {
 
 	dataDir := strings.TrimSpace(opts.DataDir)
 	if dataDir == "" {
-		// Preserve an existing ./data directory if the user already configured accounts locally
-		if info, err := os.Stat("./data"); err == nil && info.IsDir() {
+		defaultOSData := filepath.Join(baseDir, "data")
+		// If the permanent OS service vault already exists, keep using it across upgrades
+		if _, err := os.Stat(filepath.Join(defaultOSData, "tessera.db")); err == nil {
+			dataDir = defaultOSData
+		} else if info, err := os.Stat("./data"); err == nil && info.IsDir() {
+			// Otherwise preserve an existing ./data directory if the user configured accounts locally first
 			if abs, err := filepath.Abs("./data"); err == nil {
 				dataDir = abs
 			}
 		}
 		if dataDir == "" {
-			dataDir = filepath.Join(baseDir, "data")
+			dataDir = defaultOSData
 		}
 	} else {
 		abs, err := filepath.Abs(dataDir)
@@ -230,6 +238,14 @@ func Install(opts Options) (ResolvedPaths, error) {
 		return paths, fmt.Errorf("create service config dir: %w", err)
 	}
 
+	// Stop any currently running service process BEFORE replacing the executable so in-place upgrades work in one command
+	switch opts.GOOS {
+	case "darwin":
+		_ = exec.Command("launchctl", "unload", paths.ConfigPath).Run()
+	case "windows":
+		stopOtherWindowsTesseraProcs(os.Getpid())
+	}
+
 	if err := copyBinaryAtomically(srcBin, paths.InstallBinPath); err != nil {
 		return paths, fmt.Errorf("install binary to %s: %w", paths.InstallBinPath, err)
 	}
@@ -239,13 +255,13 @@ func Install(opts Options) (ResolvedPaths, error) {
 	switch opts.GOOS {
 	case "darwin":
 		plist := RenderMacPlist(paths.InstallBinPath, args, paths.DataDir, paths.LogPath)
-		_ = exec.Command("launchctl", "unload", paths.ConfigPath).Run()
 		if err := os.WriteFile(paths.ConfigPath, []byte(plist), 0o644); err != nil {
 			return paths, fmt.Errorf("write launchd plist: %w", err)
 		}
 		if out, err := exec.Command("launchctl", "load", "-w", paths.ConfigPath).CombinedOutput(); err != nil {
 			return paths, fmt.Errorf("launchctl load failed: %v (%s)", err, strings.TrimSpace(string(out)))
 		}
+		paths.PathNote = ensureUnixCLIOnPath(paths.InstallBinPath)
 
 	case "linux":
 		isRoot := os.Geteuid() == 0
@@ -256,8 +272,17 @@ func Install(opts Options) (ResolvedPaths, error) {
 		if err := runSystemctl(isRoot, "daemon-reload"); err != nil {
 			return paths, err
 		}
-		if err := runSystemctl(isRoot, "enable", "--now", linuxUnitName); err != nil {
+		if err := runSystemctl(isRoot, "enable", linuxUnitName); err != nil {
 			return paths, err
+		}
+		// Use restart so both fresh installs and upgrades from an already-running version launch the new binary
+		if err := runSystemctl(isRoot, "restart", linuxUnitName); err != nil {
+			return paths, err
+		}
+		if isRoot {
+			paths.PathNote = "/usr/local/bin/tessera (in PATH)"
+		} else {
+			paths.PathNote = ensureUnixCLIOnPath(paths.InstallBinPath)
 		}
 
 	case "windows":
@@ -269,9 +294,13 @@ func Install(opts Options) (ResolvedPaths, error) {
 		if out, err := exec.Command("schtasks", "/Create", "/TN", windowsTaskName, "/TR", tr, "/SC", "ONLOGON", "/F").CombinedOutput(); err != nil {
 			return paths, fmt.Errorf("schtasks register failed: %v (%s)", err, strings.TrimSpace(string(out)))
 		}
-		_ = exec.Command("taskkill", "/IM", "tessera.exe", "/F").Run()
+		stopOtherWindowsTesseraProcs(os.Getpid())
 		if err := exec.Command("wscript.exe", paths.ConfigPath).Start(); err != nil {
 			return paths, fmt.Errorf("start background task: %w", err)
+		}
+		winBinDir := filepath.Dir(paths.InstallBinPath)
+		if err := ensureWindowsUserPath(winBinDir); err == nil {
+			paths.PathNote = winBinDir + " (added to User PATH — open a new terminal to run `tessera` anywhere)"
 		}
 	}
 
@@ -291,15 +320,20 @@ func Uninstall(opts Options) error {
 	case "darwin":
 		_ = exec.Command("launchctl", "unload", "-w", paths.ConfigPath).Run()
 		_ = os.Remove(paths.ConfigPath)
+		removeUnixCLIPATH(paths.InstallBinPath)
 	case "linux":
 		isRoot := os.Geteuid() == 0
 		_ = runSystemctl(isRoot, "disable", "--now", linuxUnitName)
 		_ = os.Remove(paths.ConfigPath)
 		_ = runSystemctl(isRoot, "daemon-reload")
+		if !isRoot {
+			removeUnixCLIPATH(paths.InstallBinPath)
+		}
 	case "windows":
 		_ = exec.Command("schtasks", "/Delete", "/TN", windowsTaskName, "/F").Run()
-		_ = exec.Command("taskkill", "/IM", "tessera.exe", "/F").Run()
+		stopOtherWindowsTesseraProcs(os.Getpid())
 		_ = os.Remove(paths.ConfigPath)
+		_ = removeWindowsUserPath(filepath.Dir(paths.InstallBinPath))
 	}
 	return nil
 }
@@ -349,7 +383,12 @@ func Stop(opts Options) error {
 	case "linux":
 		return runSystemctl(os.Geteuid() == 0, "stop", linuxUnitName)
 	case "windows":
-		out, err := exec.Command("taskkill", "/IM", "tessera.exe", "/F").CombinedOutput()
+		out, err := exec.Command(
+			"taskkill",
+			"/F",
+			"/FI", "IMAGENAME eq tessera.exe",
+			"/FI", fmt.Sprintf("PID ne %d", os.Getpid()),
+		).CombinedOutput()
 		if err != nil {
 			return fmt.Errorf("%v (%s)", err, strings.TrimSpace(string(out)))
 		}
@@ -438,7 +477,275 @@ func copyBinaryAtomically(src, dst string) error {
 		_ = os.Remove(tmp)
 		return err
 	}
-	return os.Rename(tmp, dst)
+
+	// Retry rename briefly on Windows in case a stopped process handle takes a few milliseconds to release
+	var renameErr error
+	for attempt := 0; attempt < 10; attempt++ {
+		renameErr = os.Rename(tmp, dst)
+		if renameErr == nil {
+			return nil
+		}
+		time.Sleep(80 * time.Millisecond)
+	}
+	_ = os.Remove(tmp)
+	return renameErr
+}
+
+func stopOtherWindowsTesseraProcs(selfPID int) {
+	_ = exec.Command(
+		"taskkill",
+		"/F",
+		"/FI", "IMAGENAME eq tessera.exe",
+		"/FI", fmt.Sprintf("PID ne %d", selfPID),
+	).Run()
+}
+
+// --- Cross-Platform User PATH Management ---
+
+func normalizeWinDir(p string) string {
+	return strings.TrimRight(strings.TrimSpace(p), `\/`)
+}
+
+// MergeWindowsUserPath idempotently appends targetDir to a semicolon-separated Windows User Path string.
+func MergeWindowsUserPath(currentUserPath, targetDir string) (updated string, changed bool) {
+	cleanTarget := normalizeWinDir(targetDir)
+	if cleanTarget == "" {
+		return currentUserPath, false
+	}
+	var kept []string
+	for _, raw := range strings.Split(currentUserPath, ";") {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		if strings.EqualFold(normalizeWinDir(trimmed), cleanTarget) {
+			return currentUserPath, false
+		}
+		kept = append(kept, trimmed)
+	}
+	kept = append(kept, cleanTarget)
+	return strings.Join(kept, ";"), true
+}
+
+// StripWindowsUserPath removes targetDir case-insensitively from a semicolon-separated Windows User Path string.
+func StripWindowsUserPath(currentUserPath, targetDir string) (updated string, changed bool) {
+	cleanTarget := normalizeWinDir(targetDir)
+	if cleanTarget == "" || strings.TrimSpace(currentUserPath) == "" {
+		return currentUserPath, false
+	}
+	var kept []string
+	for _, raw := range strings.Split(currentUserPath, ";") {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		if strings.EqualFold(normalizeWinDir(trimmed), cleanTarget) {
+			changed = true
+			continue
+		}
+		kept = append(kept, trimmed)
+	}
+	return strings.Join(kept, ";"), changed
+}
+
+func ensureWindowsUserPath(binDir string) error {
+	// Reads ONLY the User-scoped Path (HKCU\Environment\Path), appends TESSERA_BIN_DIR if missing,
+	// and writes back via SetEnvironmentVariable(..., 'User') which broadcasts WM_SETTINGCHANGE automatically.
+	const psScript = `
+$dir = $env:TESSERA_BIN_DIR.Trim().TrimEnd('\')
+if (-not $dir) { exit 0 }
+$cur = [Environment]::GetEnvironmentVariable('Path', 'User')
+$parts = @()
+if ($cur) { $parts = $cur.Split(';') | Where-Object { $_.Trim() -ne '' } }
+foreach ($p in $parts) {
+  if ($p.Trim().TrimEnd('\') -ieq $dir) { exit 0 }
+}
+$updated = (($parts + $dir) -join ';')
+[Environment]::SetEnvironmentVariable('Path', $updated, 'User')
+`
+	cmd := exec.Command("powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", psScript)
+	cmd.Env = append(os.Environ(), "TESSERA_BIN_DIR="+binDir)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("update Windows User PATH: %v (%s)", err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+func removeWindowsUserPath(binDir string) error {
+	const psScript = `
+$dir = $env:TESSERA_BIN_DIR.Trim().TrimEnd('\')
+if (-not $dir) { exit 0 }
+$cur = [Environment]::GetEnvironmentVariable('Path', 'User')
+if (-not $cur) { exit 0 }
+$kept = @($cur.Split(';') | Where-Object { $_.Trim() -ne '' -and ($_.Trim().TrimEnd('\') -ine $dir) })
+$updated = ($kept -join ';')
+if ($updated -ne $cur) {
+  [Environment]::SetEnvironmentVariable('Path', $updated, 'User')
+}
+`
+	cmd := exec.Command("powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", psScript)
+	cmd.Env = append(os.Environ(), "TESSERA_BIN_DIR="+binDir)
+	_, err := cmd.CombinedOutput()
+	return err
+}
+
+// UpsertShellProfilePathBlock adds or updates a managed PATH block inside a Unix shell profile text.
+func UpsertShellProfilePathBlock(existingContent, binDirExpr string) string {
+	cleaned := StripShellProfilePathBlock(existingContent)
+	block := fmt.Sprintf("%s\nexport PATH=\"%s:$PATH\"\n%s\n", shellBlockStart, binDirExpr, shellBlockEnd)
+	if cleaned == "" {
+		return block
+	}
+	if !strings.HasSuffix(cleaned, "\n") {
+		cleaned += "\n"
+	}
+	return cleaned + "\n" + block
+}
+
+// StripShellProfilePathBlock removes the managed `# >>> tessera path >>> ... # <<< tessera path <<<` block.
+func StripShellProfilePathBlock(existingContent string) string {
+	startIdx := strings.Index(existingContent, shellBlockStart)
+	if startIdx < 0 {
+		return existingContent
+	}
+	endIdx := strings.Index(existingContent[startIdx:], shellBlockEnd)
+	if endIdx < 0 {
+		return existingContent
+	}
+	afterEnd := startIdx + endIdx + len(shellBlockEnd)
+	if afterEnd < len(existingContent) && existingContent[afterEnd] == '\r' {
+		afterEnd++
+	}
+	if afterEnd < len(existingContent) && existingContent[afterEnd] == '\n' {
+		afterEnd++
+	}
+	prefix := strings.TrimRight(existingContent[:startIdx], "\r\n")
+	suffix := existingContent[afterEnd:]
+	if prefix == "" {
+		return strings.TrimLeft(suffix, "\r\n")
+	}
+	if suffix == "" {
+		return prefix + "\n"
+	}
+	return prefix + "\n" + suffix
+}
+
+func isDirInCurrentPATH(dir string) bool {
+	cleanTarget := filepath.Clean(dir)
+	for _, entry := range filepath.SplitList(os.Getenv("PATH")) {
+		if entry != "" && filepath.Clean(entry) == cleanTarget {
+			return true
+		}
+	}
+	return false
+}
+
+func tryCreateSymlink(targetBin, linkPath string) error {
+	if existingTarget, err := os.Readlink(linkPath); err == nil {
+		if existingTarget == targetBin {
+			return nil
+		}
+		_ = os.Remove(linkPath)
+	} else if info, statErr := os.Lstat(linkPath); statErr == nil {
+		// Don't clobber an unrelated regular binary in /usr/local/bin or /opt/homebrew/bin unless it's already ours
+		if info.Mode()&os.ModeSymlink == 0 {
+			return fmt.Errorf("%s already exists and is not a symlink", linkPath)
+		}
+		_ = os.Remove(linkPath)
+	}
+	return os.Symlink(targetBin, linkPath)
+}
+
+func ensureUnixCLIOnPath(installBinPath string) string {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return ""
+	}
+
+	// 1. Prefer symlinking into a writable directory ALREADY on the user's current PATH (/opt/homebrew/bin, /usr/local/bin, ~/.local/bin)
+	preferredDirs := []string{
+		filepath.Join(home, ".local", "bin"),
+		"/opt/homebrew/bin",
+		"/usr/local/bin",
+	}
+	for _, dir := range preferredDirs {
+		if !isDirInCurrentPATH(dir) {
+			continue
+		}
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			continue
+		}
+		linkPath := filepath.Join(dir, "tessera")
+		if err := tryCreateSymlink(installBinPath, linkPath); err == nil {
+			return linkPath + " (in PATH — run `tessera` from any terminal)"
+		}
+	}
+
+	// 2. Otherwise symlink into ~/.local/bin/tessera and add a managed PATH export block to user's shell rc file(s)
+	localBin := filepath.Join(home, ".local", "bin")
+	if err := os.MkdirAll(localBin, 0o755); err != nil {
+		return ""
+	}
+	linkPath := filepath.Join(localBin, "tessera")
+	if err := tryCreateSymlink(installBinPath, linkPath); err != nil {
+		return ""
+	}
+
+	for _, rcPath := range candidateUnixShellProfiles(home) {
+		raw, _ := os.ReadFile(rcPath)
+		updated := UpsertShellProfilePathBlock(string(raw), "$HOME/.local/bin")
+		_ = os.WriteFile(rcPath, []byte(updated), 0o644)
+	}
+	return linkPath + " (added ~/.local/bin to shell PATH — open a new terminal to run `tessera`)"
+}
+
+func removeUnixCLIPATH(installBinPath string) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return
+	}
+	dirs := []string{
+		filepath.Join(home, ".local", "bin"),
+		"/opt/homebrew/bin",
+		"/usr/local/bin",
+	}
+	for _, dir := range dirs {
+		linkPath := filepath.Join(dir, "tessera")
+		if target, err := os.Readlink(linkPath); err == nil && target == installBinPath {
+			_ = os.Remove(linkPath)
+		}
+	}
+	for _, rcPath := range candidateUnixShellProfiles(home) {
+		if raw, err := os.ReadFile(rcPath); err == nil {
+			cleaned := StripShellProfilePathBlock(string(raw))
+			if cleaned != string(raw) {
+				_ = os.WriteFile(rcPath, []byte(cleaned), 0o644)
+			}
+		}
+	}
+}
+
+func candidateUnixShellProfiles(home string) []string {
+	shell := filepath.Base(os.Getenv("SHELL"))
+	var targets []string
+	switch shell {
+	case "zsh":
+		targets = append(targets, filepath.Join(home, ".zshrc"))
+	case "bash":
+		if runtime.GOOS == "darwin" {
+			targets = append(targets, filepath.Join(home, ".bash_profile"))
+		} else {
+			targets = append(targets, filepath.Join(home, ".bashrc"))
+		}
+	default:
+		if runtime.GOOS == "darwin" {
+			targets = append(targets, filepath.Join(home, ".zshrc"))
+		} else {
+			targets = append(targets, filepath.Join(home, ".bashrc"), filepath.Join(home, ".profile"))
+		}
+	}
+	return targets
 }
 
 func xmlEscape(s string) string {

@@ -49,7 +49,7 @@ tessera service start       # start background service
 tessera service uninstall   # stop and remove auto-start (preserves your data vault)
 ```
 
-`service install` copies the binary into a permanent OS application directory (`~/Library/Application Support/Tessera` on macOS, `~/.local/share/tessera` or `/usr/local/bin` on Linux, `%LOCALAPPDATA%\Tessera` on Windows) so deleting the downloaded file from `Downloads` will not break the service.
+`service install` copies the binary into a permanent OS application directory (`~/Library/Application Support/Tessera/bin` on macOS, `~/.local/share/tessera/bin` or `/usr/local/bin` on Linux, `%LOCALAPPDATA%\Tessera\bin` on Windows) and adds `tessera` to your user `PATH` so deleting the downloaded file from `Downloads` will not break the service and `tessera service status|stop|start|uninstall` works from any terminal (`service uninstall` removes the `PATH` entry cleanly).
 
 ---
 

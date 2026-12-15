@@ -42,3 +42,45 @@ func TestServiceGenerators(t *testing.T) {
 		t.Fatalf("unexpected Windows VBScript:\n%s", vbs)
 	}
 }
+
+func TestWindowsAndUnixPathHelpers(t *testing.T) {
+	winTarget := `C:\Users\Alice\AppData\Local\Tessera\bin`
+
+	// 1. Empty User Path -> adds clean entry without leading semicolon
+	p1, ch1 := service.MergeWindowsUserPath("", winTarget)
+	if !ch1 || p1 != winTarget {
+		t.Fatalf("expected %q, got %q (changed=%v)", winTarget, p1, ch1)
+	}
+
+	// 2. Existing User Path -> appends once, idempotent case-insensitively and ignoring trailing slash
+	existing := `C:\Users\Alice\AppData\Local\Microsoft\WindowsApps;C:\Tools\bin`
+	p2, ch2 := service.MergeWindowsUserPath(existing, winTarget)
+	if !ch2 || p2 != existing+";"+winTarget {
+		t.Fatalf("unexpected merged path: %q", p2)
+	}
+	p3, ch3 := service.MergeWindowsUserPath(p2, `c:\users\alice\appdata\local\tessera\bin\`)
+	if ch3 || p3 != p2 {
+		t.Fatalf("expected idempotent no-op on duplicate Windows PATH entry, got changed=%v %q", ch3, p3)
+	}
+
+	// 3. Uninstall strips ONLY Tessera's bin directory while preserving all other user PATH entries
+	stripped, chStrip := service.StripWindowsUserPath(p2, `c:\users\alice\AppData\Local\Tessera\bin\`)
+	if !chStrip || stripped != existing {
+		t.Fatalf("expected stripped path %q, got %q (changed=%v)", existing, stripped, chStrip)
+	}
+
+	// 4. Unix shell profile managed PATH block is idempotent and strips cleanly
+	origRC := "# User zshrc\nalias ll='ls -la'\n"
+	withBlock := service.UpsertShellProfilePathBlock(origRC, "$HOME/.local/bin")
+	if !strings.Contains(withBlock, `export PATH="$HOME/.local/bin:$PATH"`) {
+		t.Fatalf("missing PATH export in rc:\n%s", withBlock)
+	}
+	withBlockAgain := service.UpsertShellProfilePathBlock(withBlock, "$HOME/.local/bin")
+	if strings.Count(withBlockAgain, "tessera path") != 2 {
+		t.Fatalf("expected single managed block after re-run, got:\n%s", withBlockAgain)
+	}
+	restoredRC := service.StripShellProfilePathBlock(withBlockAgain)
+	if restoredRC != origRC {
+		t.Fatalf("expected exact original rc %q after uninstall strip, got %q", origRC, restoredRC)
+	}
+}
