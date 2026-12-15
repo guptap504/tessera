@@ -1,0 +1,1224 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Tessera — All Your Google Drives in One Clean File Tree</title>
+    <meta
+      name="description"
+      content="Single-binary Go + Svelte web app that unifies multiple Google Drive accounts into one fast, searchable file tree—with zero local file downloads and native Tailscale access for phones & tablets."
+    />
+    <meta property="og:title" content="Tessera — Unified Multi-Account Google Drive Tree" />
+    <meta
+      property="og:description"
+      content="See every folder and file across all your 15 GB Google Drives in one responsive tree. Single executable, metadata-only indexing, Tailscale-ready."
+    />
+    <meta property="og:image" content="https://guptap504.github.io/tessera/logo.png" />
+    <meta property="og:type" content="website" />
+    <link rel="icon" type="image/png" href="./favicon.png" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,500;12..96,600;12..96,700&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <style>
+      :root {
+        --bg-ink: #0d100e;
+        --bg-panel: #151917;
+        --bg-elevated: #1c211e;
+        --bg-row-hover: rgba(244, 240, 230, 0.048);
+
+        --line: rgba(244, 240, 230, 0.09);
+        --line-strong: rgba(244, 240, 230, 0.2);
+
+        --text: #f4f0e6;
+        --text-soft: #b3aea2;
+        --text-dim: #79756b;
+
+        --terra: #e06d53;
+        --teal: #3caea3;
+        --ochre: #e6af2e;
+        --sage: #84a98c;
+
+        --font-display: 'Bricolage Grotesque', Georgia, serif;
+        --font-sans: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif;
+        --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+      }
+
+      *,
+      *::before,
+      *::after {
+        box-sizing: border-box;
+      }
+
+      html {
+        scroll-behavior: smooth;
+      }
+
+      body {
+        margin: 0;
+        background-color: var(--bg-ink);
+        color: var(--text);
+        font-family: var(--font-sans);
+        font-size: 16px;
+        line-height: 1.55;
+        -webkit-font-smoothing: antialiased;
+        background-image:
+          radial-gradient(ellipse 65% 40% at 15% 0%, rgba(224, 109, 83, 0.13), transparent 68%),
+          radial-gradient(ellipse 55% 38% at 85% 6%, rgba(60, 174, 163, 0.09), transparent 65%);
+      }
+
+      /* Subtle architectural dot grid on hero backdrop */
+      .grid-bg {
+        background-image: radial-gradient(rgba(244, 240, 230, 0.065) 1px, transparent 1px);
+        background-size: 24px 24px;
+      }
+
+      .container {
+        width: 100%;
+        max-width: 1180px;
+        margin: 0 auto;
+        padding: 0 24px;
+      }
+
+      .mono {
+        font-family: var(--font-mono);
+        font-variant-numeric: tabular-nums;
+      }
+
+      /* Header Navigation */
+      .site-nav {
+        position: sticky;
+        top: 0;
+        z-index: 50;
+        backdrop-filter: blur(12px);
+        background: rgba(13, 16, 14, 0.84);
+        border-bottom: 1px solid var(--line);
+      }
+
+      .nav-inner {
+        height: 64px;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 16px;
+      }
+
+      .brand {
+        display: inline-flex;
+        align-items: center;
+        gap: 11px;
+        text-decoration: none;
+        color: var(--text);
+      }
+
+      .brand img {
+        width: 34px;
+        height: 34px;
+        border-radius: 8px;
+        border: 1px solid var(--line-strong);
+      }
+
+      .brand-name {
+        font-family: var(--font-display);
+        font-weight: 700;
+        font-size: 20px;
+        letter-spacing: -0.025em;
+      }
+
+      .nav-links {
+        display: flex;
+        align-items: center;
+        gap: 22px;
+      }
+
+      .nav-links a {
+        color: var(--text-soft);
+        text-decoration: none;
+        font-size: 14px;
+        font-weight: 500;
+        transition: color 0.15s ease;
+      }
+
+      .nav-links a:hover {
+        color: var(--text);
+      }
+
+      .btn {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 9px;
+        min-height: 44px;
+        padding: 0 20px;
+        border-radius: 9px;
+        border: 1px solid var(--line-strong);
+        background: var(--bg-elevated);
+        color: var(--text);
+        font-weight: 600;
+        font-size: 14.5px;
+        text-decoration: none;
+        cursor: pointer;
+        transition: transform 0.14s ease, background 0.15s ease, border-color 0.15s ease;
+      }
+
+      .btn:hover {
+        background: #252b27;
+        border-color: rgba(244, 240, 230, 0.35);
+      }
+
+      .btn:active {
+        transform: translateY(1px);
+      }
+
+      .btn-primary {
+        background: linear-gradient(180deg, #ea8167 0%, #d56045 100%);
+        border-color: rgba(255, 219, 208, 0.34);
+        color: #14100e;
+        font-weight: 700;
+        box-shadow: 0 12px 28px -10px rgba(224, 109, 83, 0.55);
+      }
+
+      .btn-primary:hover {
+        background: linear-gradient(180deg, #f08d74 0%, #df694d 100%);
+        color: #14100e;
+      }
+
+      .btn-sm {
+        min-height: 36px;
+        padding: 0 14px;
+        font-size: 13.5px;
+      }
+
+      /* Hero Section */
+      .hero {
+        padding: 68px 0 56px;
+      }
+
+      .hero-layout {
+        display: grid;
+        grid-template-columns: 1fr 1.15fr;
+        gap: 44px;
+        align-items: center;
+      }
+
+      .kicker {
+        display: inline-flex;
+        align-items: center;
+        gap: 9px;
+        padding: 5px 12px;
+        border-radius: 999px;
+        background: rgba(244, 240, 230, 0.05);
+        border: 1px solid var(--line);
+        font-size: 12px;
+        color: var(--text-soft);
+        margin-bottom: 18px;
+      }
+
+      .kicker-tiles {
+        display: inline-flex;
+        gap: 3px;
+      }
+      .kicker-tiles i {
+        width: 7px;
+        height: 7px;
+        border-radius: 2px;
+        display: inline-block;
+      }
+
+      .hero h1 {
+        font-family: var(--font-display);
+        font-size: clamp(36px, 4.6vw, 54px);
+        line-height: 1.06;
+        letter-spacing: -0.03em;
+        margin: 0 0 18px;
+      }
+
+      .hero h1 em {
+        font-style: normal;
+        color: var(--terra);
+      }
+
+      .hero-lead {
+        font-size: 17px;
+        color: var(--text-soft);
+        margin: 0 0 28px;
+        max-width: 500px;
+      }
+
+      .cta-group {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 12px;
+        align-items: center;
+      }
+
+      .os-note {
+        margin-top: 12px;
+        font-size: 12.5px;
+        color: var(--text-dim);
+      }
+      .os-note a {
+        color: var(--text-soft);
+        text-underline-offset: 3px;
+      }
+
+      .hero-specs {
+        margin-top: 30px;
+        padding-top: 22px;
+        border-top: 1px solid var(--line);
+        display: grid;
+        grid-template-columns: repeat(3, 1fr);
+        gap: 16px;
+      }
+
+      .spec-val {
+        font-family: var(--font-display);
+        font-weight: 700;
+        font-size: 20px;
+        color: var(--text);
+      }
+
+      .spec-lbl {
+        font-size: 12.5px;
+        color: var(--text-dim);
+      }
+
+      /* Interactive Live Tree Preview Window */
+      .demo-window {
+        background: #101311;
+        border: 1px solid var(--line-strong);
+        border-radius: 14px;
+        box-shadow:
+          0 32px 70px -20px rgba(0, 0, 0, 0.78),
+          0 0 0 1px rgba(255, 255, 255, 0.04) inset;
+        overflow: hidden;
+      }
+
+      .win-chrome {
+        height: 38px;
+        padding: 0 14px;
+        background: #171b18;
+        border-bottom: 1px solid var(--line);
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        font-size: 12px;
+        color: var(--text-dim);
+      }
+
+      .win-dots {
+        display: flex;
+        gap: 6px;
+      }
+      .win-dots span {
+        width: 10px;
+        height: 10px;
+        border-radius: 50%;
+        background: rgba(244, 240, 230, 0.14);
+      }
+
+      .demo-toolbar {
+        padding: 10px 12px;
+        background: #141816;
+        border-bottom: 1px solid var(--line);
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+      }
+
+      .demo-search {
+        width: 100%;
+        height: 34px;
+        padding: 0 11px;
+        border-radius: 7px;
+        border: 1px solid var(--line-strong);
+        background: #0b0d0c;
+        color: var(--text);
+        font-family: inherit;
+        font-size: 13.5px;
+        outline: none;
+      }
+      .demo-search:focus {
+        border-color: var(--terra);
+      }
+
+      .demo-pills {
+        display: flex;
+        gap: 6px;
+        overflow-x: auto;
+        scrollbar-width: none;
+      }
+      .demo-pills::-webkit-scrollbar {
+        display: none;
+      }
+
+      .demo-pill {
+        height: 27px;
+        padding: 0 10px;
+        border-radius: 999px;
+        border: 1px solid var(--line);
+        background: #0f1210;
+        color: var(--text-soft);
+        font-size: 11.5px;
+        font-weight: 500;
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        cursor: pointer;
+        white-space: nowrap;
+      }
+      .demo-pill.active {
+        background: rgba(244, 240, 230, 0.12);
+        border-color: rgba(244, 240, 230, 0.36);
+        color: var(--text);
+      }
+      .demo-pill i {
+        width: 7px;
+        height: 7px;
+        border-radius: 2px;
+        display: inline-block;
+      }
+
+      .demo-head,
+      .demo-row {
+        display: grid;
+        grid-template-columns: minmax(150px, 1fr) 175px 68px 54px;
+        align-items: center;
+        column-gap: 10px;
+        padding: 0 12px;
+      }
+
+      .demo-head {
+        height: 28px;
+        background: #131715;
+        border-bottom: 1px solid var(--line);
+        font-size: 10.5px;
+        font-weight: 600;
+        color: var(--text-dim);
+        text-transform: uppercase;
+        letter-spacing: 0.06em;
+      }
+
+      .demo-list {
+        min-height: 285px;
+        max-height: 330px;
+        overflow-y: auto;
+      }
+
+      .demo-row {
+        min-height: 34px;
+        border-bottom: 1px solid rgba(244, 240, 230, 0.045);
+        font-size: 13px;
+        cursor: pointer;
+      }
+      .demo-row:hover {
+        background: var(--bg-row-hover);
+      }
+
+      .d-name {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        min-width: 0;
+        overflow: hidden;
+      }
+      .d-name span.txt {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .d-folder {
+        font-weight: 600;
+        color: #f6f2e8;
+      }
+      .d-count {
+        font-size: 10.5px;
+        color: var(--text-dim);
+        background: rgba(244, 240, 230, 0.06);
+        padding: 0 5px;
+        border-radius: 999px;
+      }
+      .d-acc {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        font-size: 11.5px;
+        color: var(--text-soft);
+        overflow: hidden;
+      }
+      .d-acc span {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .d-dot {
+        width: 7px;
+        height: 7px;
+        border-radius: 2px;
+        flex-shrink: 0;
+      }
+      .d-size {
+        text-align: right;
+        font-size: 11.5px;
+        color: var(--text-soft);
+      }
+      .d-copy {
+        justify-self: end;
+        height: 23px;
+        padding: 0 8px;
+        border-radius: 5px;
+        border: 1px solid var(--line);
+        background: rgba(244, 240, 230, 0.04);
+        color: var(--text-soft);
+        font-size: 11px;
+        font-weight: 600;
+        cursor: pointer;
+      }
+      .d-copy:hover {
+        color: var(--text);
+        border-color: var(--line-strong);
+      }
+      .d-copy.copied {
+        color: #a6eab4;
+        border-color: rgba(132, 169, 140, 0.5);
+        background: rgba(132, 169, 140, 0.18);
+      }
+
+      .demo-foot {
+        height: 30px;
+        padding: 0 12px;
+        background: #141816;
+        border-top: 1px solid var(--line);
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        font-size: 11.5px;
+        color: var(--text-dim);
+      }
+
+      /* Problem / Why Section */
+      .section {
+        padding: 72px 0;
+        border-top: 1px solid var(--line);
+      }
+
+      .section-head {
+        max-width: 640px;
+        margin-bottom: 40px;
+      }
+
+      .eyebrow {
+        font-family: var(--font-mono);
+        font-size: 11.5px;
+        text-transform: uppercase;
+        letter-spacing: 0.12em;
+        color: var(--terra);
+        margin-bottom: 8px;
+      }
+
+      .section-head h2 {
+        font-family: var(--font-display);
+        font-size: clamp(27px, 3.4vw, 38px);
+        line-height: 1.15;
+        letter-spacing: -0.025em;
+        margin: 0 0 12px;
+      }
+
+      .section-head p {
+        margin: 0;
+        color: var(--text-soft);
+        font-size: 16px;
+      }
+
+      .pillars {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(255px, 1fr));
+        gap: 18px;
+      }
+
+      .pillar-card {
+        background: var(--bg-panel);
+        border: 1px solid var(--line);
+        border-radius: 14px;
+        padding: 24px;
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+      }
+
+      .pillar-bar {
+        width: 32px;
+        height: 4px;
+        border-radius: 2px;
+        margin-bottom: 4px;
+      }
+
+      .pillar-card h3 {
+        font-family: var(--font-display);
+        font-size: 19px;
+        margin: 0;
+      }
+
+      .pillar-card p {
+        margin: 0;
+        color: var(--text-soft);
+        font-size: 14.5px;
+      }
+
+      /* 3-Step Service Setup */
+      .steps-grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+        gap: 20px;
+      }
+
+      .step-box {
+        background: var(--bg-panel);
+        border: 1px solid var(--line);
+        border-radius: 14px;
+        padding: 24px;
+      }
+
+      .step-num {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        width: 28px;
+        height: 28px;
+        border-radius: 7px;
+        background: rgba(224, 109, 83, 0.16);
+        color: #f49b85;
+        font-weight: 700;
+        font-size: 13px;
+        margin-bottom: 14px;
+      }
+
+      .step-box h3 {
+        font-family: var(--font-display);
+        font-size: 18px;
+        margin: 0 0 8px;
+      }
+
+      .step-box p {
+        margin: 0 0 14px;
+        color: var(--text-soft);
+        font-size: 14.5px;
+      }
+
+      .cmd-snippet {
+        padding: 11px 13px;
+        border-radius: 8px;
+        background: #0b0d0c;
+        border: 1px solid var(--line);
+        font-size: 12.5px;
+        color: #e8e1d1;
+        overflow-x: auto;
+      }
+
+      /* Downloads Table */
+      .dl-grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+        gap: 14px;
+      }
+
+      .dl-card {
+        background: var(--bg-panel);
+        border: 1px solid var(--line);
+        border-radius: 12px;
+        padding: 18px 20px;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        text-decoration: none;
+        color: var(--text);
+        transition: border-color 0.15s ease, transform 0.15s ease;
+      }
+
+      .dl-card:hover {
+        border-color: var(--terra);
+        transform: translateY(-2px);
+      }
+
+      .dl-os {
+        font-weight: 700;
+        font-size: 15px;
+      }
+
+      .dl-arch {
+        font-size: 12.5px;
+        color: var(--text-dim);
+      }
+
+      .dl-tag {
+        padding: 5px 10px;
+        border-radius: 7px;
+        background: rgba(244, 240, 230, 0.06);
+        font-size: 12px;
+        color: var(--text-soft);
+      }
+
+      /* Footer */
+      .site-footer {
+        border-top: 1px solid var(--line);
+        padding: 36px 0 48px;
+        color: var(--text-dim);
+        font-size: 13.5px;
+      }
+
+      .footer-inner {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        gap: 16px;
+        flex-wrap: wrap;
+      }
+
+      .footer-links {
+        display: flex;
+        gap: 20px;
+        flex-wrap: wrap;
+      }
+
+      .footer-links a {
+        color: var(--text-soft);
+        text-decoration: none;
+      }
+      .footer-links a:hover {
+        color: var(--text);
+      }
+
+      @media (max-width: 940px) {
+        .hero-layout {
+          grid-template-columns: 1fr;
+        }
+        .hero {
+          padding: 42px 0 40px;
+        }
+      }
+
+      @media (max-width: 620px) {
+        .nav-links a.hide-sm {
+          display: none;
+        }
+        .demo-head,
+        .demo-row {
+          grid-template-columns: minmax(130px, 1fr) 130px 54px;
+        }
+        .d-size,
+        .demo-head .h-size {
+          display: none;
+        }
+        .hero-specs {
+          grid-template-columns: 1fr 1fr;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <header class="site-nav">
+      <div class="container nav-inner">
+        <a href="./" class="brand">
+          <img src="./logo.png" alt="Tessera logo" />
+          <span class="brand-name">Tessera</span>
+        </a>
+        <nav class="nav-links">
+          <a href="#features" class="hide-sm">How It Works</a>
+          <a href="#install" class="hide-sm">Service Setup</a>
+          <a href="#downloads">Downloads</a>
+          <a href="https://github.com/guptap504/tessera" target="_blank" rel="noopener noreferrer">
+            GitHub ↗
+          </a>
+        </nav>
+      </div>
+    </header>
+
+    <main>
+      <section class="hero grid-bg">
+        <div class="container hero-layout">
+          <div>
+            <div class="kicker">
+              <span class="kicker-tiles">
+                <i style="background: var(--terra)"></i>
+                <i style="background: var(--teal)"></i>
+                <i style="background: var(--ochre)"></i>
+                <i style="background: var(--sage)"></i>
+              </span>
+              <span>Go + Svelte 5 · Single Self-Hosted Executable</span>
+            </div>
+
+            <h1>All your Google Drives, in <em>one</em> calm file tree.</h1>
+            <p class="hero-lead">
+              Connect multiple 15 GB Google accounts and browse every existing folder and file in one searchable view—knowing immediately which email owns each file, with zero local file downloads.
+            </p>
+
+            <div class="cta-group">
+              <a
+                id="primary-dl"
+                class="btn btn-primary"
+                href="https://github.com/guptap504/tessera/releases/latest"
+              >
+                ↓ Download Tessera
+              </a>
+              <a
+                class="btn"
+                href="https://github.com/guptap504/tessera"
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                View Source on GitHub
+              </a>
+            </div>
+            <div class="os-note" id="os-subnote">
+              Prebuilt ~4.5 MB single binaries for <a href="#downloads">macOS, Windows, and Linux</a>.
+            </div>
+
+            <div class="hero-specs">
+              <div>
+                <div class="spec-val mono">0 bytes</div>
+                <div class="spec-lbl">Downloaded to index Drives</div>
+              </div>
+              <div>
+                <div class="spec-val mono">1 binary</div>
+                <div class="spec-lbl">Embedded UI + SQLite vault</div>
+              </div>
+              <div>
+                <div class="spec-val mono">Tailscale</div>
+                <div class="spec-lbl">Ready for phones &amp; tablets</div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Live Interactive File Tree Preview -->
+          <div class="demo-window" aria-label="Interactive Tessera file tree preview">
+            <div class="win-chrome">
+              <div class="win-dots"><span></span><span></span><span></span></div>
+              <span class="mono">Interactive Preview — Try clicking folders or searching</span>
+            </div>
+
+            <div class="demo-toolbar">
+              <input
+                id="demo-q"
+                class="demo-search"
+                type="search"
+                placeholder="Search files, folders, or @gmail.com…"
+              />
+              <div class="demo-pills" id="demo-pills"></div>
+            </div>
+
+            <div class="demo-head">
+              <div>Name</div>
+              <div>Google Account</div>
+              <div class="h-size" style="text-align: right">Size</div>
+              <div style="text-align: right">Link</div>
+            </div>
+
+            <div class="demo-list" id="demo-tree"></div>
+
+            <div class="demo-foot mono">
+              <span>23.4 GB used of 45.0 GB (3 accounts)</span>
+              <span>0ms instant tree filter</span>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section id="features" class="section">
+        <div class="container">
+          <div class="section-head">
+            <div class="eyebrow">Built for Real Families &amp; Home Servers</div>
+            <h2>No clutter. No Docker stack. Just your files.</h2>
+            <p>
+              Designed so anyone in the family can open a bookmark on their phone, iPad, or laptop, type a word, and jump straight to the right Google Drive file.
+            </p>
+          </div>
+
+          <div class="pillars">
+            <article class="pillar-card">
+              <div class="pillar-bar" style="background: var(--terra)"></div>
+              <h3>Metadata-Only Existing View</h3>
+              <p>
+                Indexes your existing folders and files using Google's metadata-only scope (<code>drive.metadata.readonly</code>). Your personal files stay in Google Drive and are never downloaded onto the host disk.
+              </p>
+            </article>
+
+            <article class="pillar-card">
+              <div class="pillar-bar" style="background: var(--teal)"></div>
+              <h3>Email-First Account Clarity</h3>
+              <p>
+                People often create several Google accounts under the exact same name. Every folder row, file row, filter pill, and upload selector displays the exact email address and color dot.
+              </p>
+            </article>
+
+            <article class="pillar-card">
+              <div class="pillar-bar" style="background: var(--ochre)"></div>
+              <h3>Direct Streaming Uploads</h3>
+              <p>
+                Drop a file to stream it straight through Go into Google Drive with constant <code>O(1)</code> memory—automatically picking the account with the most free space or targeting an email you choose.
+              </p>
+            </article>
+
+            <article class="pillar-card">
+              <div class="pillar-bar" style="background: var(--sage)"></div>
+              <h3>Phone &amp; Tablet Friendly over Tailscale</h3>
+              <p>
+                Run with <code>-tailscale</code> to restrict access strictly to your private Tailnet and localhost. Responsive touch rows make copying links or opening files effortless on mobile.
+              </p>
+            </article>
+          </div>
+        </div>
+      </section>
+
+      <section id="install" class="section">
+        <div class="container">
+          <div class="section-head">
+            <div class="eyebrow">Run as a Background Service</div>
+            <h2>Up and running in three steps.</h2>
+            <p>
+              Tessera includes a built-in service installer for macOS (<code>launchd</code>), Linux (<code>systemd</code>), and Windows (windowless background task)—so it starts automatically whenever the computer turns on.
+            </p>
+          </div>
+
+          <div class="steps-grid">
+            <div class="step-box">
+              <div class="step-num mono">01</div>
+              <h3>Download Single Executable</h3>
+              <p>Grab the archive for your computer below. Everything—web UI, database engine, and Google sign-in—is packed inside one ~4.5 MB binary.</p>
+              <div class="cmd-snippet mono">tar -xzf tessera-macos-arm64.tar.gz</div>
+            </div>
+
+            <div class="step-box">
+              <div class="step-num mono">02</div>
+              <h3>Install Background Service</h3>
+              <p>Copies Tessera into your system application directory and enables automatic startup on boot (add <code>-tailscale</code> for phone/tablet access).</p>
+              <div class="cmd-snippet mono">./tessera service install -tailscale</div>
+            </div>
+
+            <div class="step-box">
+              <div class="step-num mono">03</div>
+              <h3>Connect Your Google Accounts</h3>
+              <p>Open <code>http://localhost:8480</code> (or your Tailscale IP), set a local password, and tap <strong>+ Add Google Account</strong> for each Drive.</p>
+              <div class="cmd-snippet mono">http://localhost:8480</div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section id="downloads" class="section">
+        <div class="container">
+          <div class="section-head">
+            <div class="eyebrow">Prebuilt Releases</div>
+            <h2>Download Tessera</h2>
+            <p>
+              Compiled automatically via GitHub Actions with zero external runtime dependencies. SHA-256 checksums are published with every release.
+            </p>
+          </div>
+
+          <div class="dl-grid">
+            <a
+              class="dl-card"
+              href="https://github.com/guptap504/tessera/releases/latest/download/tessera-macos-arm64.tar.gz"
+            >
+              <div>
+                <div class="dl-os">macOS (Apple Silicon)</div>
+                <div class="dl-arch mono">M1 / M2 / M3 / M4 · arm64</div>
+              </div>
+              <span class="dl-tag mono">.tar.gz</span>
+            </a>
+
+            <a
+              class="dl-card"
+              href="https://github.com/guptap504/tessera/releases/latest/download/tessera-macos-amd64.tar.gz"
+            >
+              <div>
+                <div class="dl-os">macOS (Intel)</div>
+                <div class="dl-arch mono">x86_64 · amd64</div>
+              </div>
+              <span class="dl-tag mono">.tar.gz</span>
+            </a>
+
+            <a
+              class="dl-card"
+              href="https://github.com/guptap504/tessera/releases/latest/download/tessera-windows-amd64.zip"
+            >
+              <div>
+                <div class="dl-os">Windows (64-bit)</div>
+                <div class="dl-arch mono">Windows 10 / 11 · amd64</div>
+              </div>
+              <span class="dl-tag mono">.zip</span>
+            </a>
+
+            <a
+              class="dl-card"
+              href="https://github.com/guptap504/tessera/releases/latest/download/tessera-windows-arm64.zip"
+            >
+              <div>
+                <div class="dl-os">Windows (ARM64)</div>
+                <div class="dl-arch mono">Snapdragon / ARM · arm64</div>
+              </div>
+              <span class="dl-tag mono">.zip</span>
+            </a>
+
+            <a
+              class="dl-card"
+              href="https://github.com/guptap504/tessera/releases/latest/download/tessera-linux-amd64.tar.gz"
+            >
+              <div>
+                <div class="dl-os">Linux (x86_64)</div>
+                <div class="dl-arch mono">Ubuntu / Debian / Fedora · amd64</div>
+              </div>
+              <span class="dl-tag mono">.tar.gz</span>
+            </a>
+
+            <a
+              class="dl-card"
+              href="https://github.com/guptap504/tessera/releases/latest/download/tessera-linux-arm64.tar.gz"
+            >
+              <div>
+                <div class="dl-os">Linux (ARM64)</div>
+                <div class="dl-arch mono">Raspberry Pi / ARM Server · arm64</div>
+              </div>
+              <span class="dl-tag mono">.tar.gz</span>
+            </a>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="site-footer">
+      <div class="container footer-inner">
+        <div>Tessera · Self-Hosted Multi-Account Google Drive Tree</div>
+        <div class="footer-links">
+          <a href="https://github.com/guptap504/tessera">GitHub Repository</a>
+          <a href="https://github.com/guptap504/tessera/releases">Releases</a>
+          <a href="./privacy.html">Privacy Policy</a>
+          <a href="./terms.html">Terms of Use</a>
+        </div>
+      </div>
+    </footer>
+
+    <script>
+      // 1. OS-Aware Primary Download Button
+      ;(function detectOS() {
+        const ua = navigator.userAgent.toLowerCase()
+        const btn = document.getElementById('primary-dl')
+        const base = 'https://github.com/guptap504/tessera/releases/latest/download/'
+        if (!btn) return
+        if (ua.includes('mac')) {
+          btn.href = base + 'tessera-macos-arm64.tar.gz'
+          btn.textContent = '↓ Download for macOS'
+        } else if (ua.includes('win')) {
+          btn.href = base + 'tessera-windows-amd64.zip'
+          btn.textContent = '↓ Download for Windows'
+        } else if (ua.includes('linux') && !ua.includes('android')) {
+          btn.href = base + 'tessera-linux-amd64.tar.gz'
+          btn.textContent = '↓ Download for Linux'
+        }
+      })()
+
+      // 2. Interactive Live File Tree Demo
+      ;(function initDemo() {
+        const accounts = [
+          { id: 'a1', email: 'rajesh.home@gmail.com', color: '#E06D53' },
+          { id: 'a2', email: 'rajesh.docs02@gmail.com', color: '#3CAEA3' },
+          { id: 'a3', email: 'family.photos99@gmail.com', color: '#E6AF2E' },
+        ]
+
+        const nodes = [
+          {
+            id: 'f-prop',
+            kind: 'folder',
+            name: 'Property & Tax Records',
+            children: [
+              { id: 'd1', kind: 'file', name: 'ITR-Acknowledgement-2025.pdf', acc: 'a2', size: '1.4 MB' },
+              { id: 'd2', kind: 'file', name: 'House-Deed-Scan.pdf', acc: 'a1', size: '18.2 MB' },
+              { id: 'd3', kind: 'file', name: 'Property-Tax-Receipt.pdf', acc: 'a2', size: '640 KB' },
+            ],
+          },
+          {
+            id: 'f-med',
+            kind: 'folder',
+            name: 'Medical & Insurance',
+            children: [
+              { id: 'd4', kind: 'file', name: 'Health-Policy-Renewal-2026.pdf', acc: 'a1', size: '2.1 MB' },
+              { id: 'd5', kind: 'file', name: 'Annual-Lab-Report.pdf', acc: 'a1', size: '3.8 MB' },
+            ],
+          },
+          {
+            id: 'f-trip',
+            kind: 'folder',
+            name: 'Family Trips',
+            children: [
+              { id: 'd6', kind: 'file', name: 'Shimla-Anniversary-Album.zip', acc: 'a3', size: '1.9 GB' },
+              { id: 'd7', kind: 'file', name: 'Flight-Tickets-Delhi.pdf', acc: 'a2', size: '420 KB' },
+            ],
+          },
+          { id: 'd8', kind: 'file', name: 'Passport-Renewal-Copy.pdf', acc: 'a1', size: '2.7 MB' },
+          { id: 'd9', kind: 'file', name: 'Bank-FD-Summary.xlsx', acc: 'a2', size: '195 KB' },
+        ]
+
+        const expanded = new Set(['f-prop', 'f-med'])
+        let activeAcc = ''
+        let query = ''
+        let copiedId = ''
+
+        const pillsEl = document.getElementById('demo-pills')
+        const treeEl = document.getElementById('demo-tree')
+        const qEl = document.getElementById('demo-q')
+
+        function accObj(id) {
+          return accounts.find((a) => a.id === id)
+        }
+
+        function renderPills() {
+          let html = `<button class="demo-pill ${activeAcc === '' ? 'active' : ''}" data-acc="">All Accounts (9)</button>`
+          for (const a of accounts) {
+            html += `<button class="demo-pill ${activeAcc === a.id ? 'active' : ''}" data-acc="${a.id}"><i style="background:${a.color}"></i>${a.email}</button>`
+          }
+          pillsEl.innerHTML = html
+          pillsEl.querySelectorAll('button').forEach((b) => {
+            b.onclick = () => {
+              const id = b.getAttribute('data-acc') || ''
+              activeAcc = activeAcc === id ? '' : id
+              renderPills()
+              renderTree()
+            }
+          })
+        }
+
+        function matches(text) {
+          if (!query.trim()) return true
+          return query
+            .trim()
+            .toLowerCase()
+            .split(/\s+/)
+            .every((t) => text.toLowerCase().includes(t))
+        }
+
+        function renderTree() {
+          const rows = []
+          const searching = query.trim().length > 0
+
+          for (const n of nodes) {
+            if (n.kind === 'folder') {
+              const kids = n.children.filter((c) => {
+                if (activeAcc && c.acc !== activeAcc) return false
+                const a = accObj(c.acc)
+                return matches(`${n.name}/${c.name} ${a.email}`)
+              })
+              if (kids.length === 0) continue
+
+              const folderAccs = [...new Set(kids.map((k) => k.acc))].map(accObj)
+              const accLabel =
+                folderAccs.length === 1
+                  ? folderAccs[0].email
+                  : `${folderAccs[0].email} +${folderAccs.length - 1}`
+              const isOpen = searching || expanded.has(n.id)
+
+              rows.push(`
+                <div class="demo-row" data-folder="${n.id}">
+                  <div class="d-name">
+                    <span class="mono" style="width:12px;color:#79756b">${isOpen ? '▾' : '▸'}</span>
+                    <span style="color:#e2b354">📁</span>
+                    <span class="txt d-folder">${n.name}</span>
+                    <span class="d-count mono">${kids.length}</span>
+                  </div>
+                  <div class="d-acc mono">
+                    <i class="d-dot" style="background:${folderAccs[0].color}"></i>
+                    <span>${accLabel}</span>
+                  </div>
+                  <div class="d-size mono">—</div>
+                  <button class="d-copy ${copiedId === n.id ? 'copied' : ''}" data-copy="${n.id}">
+                    ${copiedId === n.id ? '✓' : 'Copy'}
+                  </button>
+                </div>
+              `)
+
+              if (isOpen) {
+                for (const k of kids) {
+                  const a = accObj(k.acc)
+                  rows.push(`
+                    <div class="demo-row" data-file="${k.id}">
+                      <div class="d-name" style="padding-left:20px">
+                        <span style="width:12px"></span>
+                        <span style="opacity:0.65">📄</span>
+                        <span class="txt">${k.name}</span>
+                      </div>
+                      <div class="d-acc mono">
+                        <i class="d-dot" style="background:${a.color}"></i>
+                        <span>${a.email}</span>
+                      </div>
+                      <div class="d-size mono">${k.size}</div>
+                      <button class="d-copy ${copiedId === k.id ? 'copied' : ''}" data-copy="${k.id}">
+                        ${copiedId === k.id ? '✓' : 'Copy'}
+                      </button>
+                    </div>
+                  `)
+                }
+              }
+            } else {
+              if (activeAcc && n.acc !== activeAcc) continue
+              const a = accObj(n.acc)
+              if (!matches(`${n.name} ${a.email}`)) continue
+              rows.push(`
+                <div class="demo-row" data-file="${n.id}">
+                  <div class="d-name">
+                    <span style="width:12px"></span>
+                    <span style="opacity:0.65">📄</span>
+                    <span class="txt">${n.name}</span>
+                  </div>
+                  <div class="d-acc mono">
+                    <i class="d-dot" style="background:${a.color}"></i>
+                    <span>${a.email}</span>
+                  </div>
+                  <div class="d-size mono">${n.size}</div>
+                  <button class="d-copy ${copiedId === n.id ? 'copied' : ''}" data-copy="${n.id}">
+                    ${copiedId === n.id ? '✓' : 'Copy'}
+                  </button>
+                </div>
+              `)
+            }
+          }
+
+          treeEl.innerHTML =
+            rows.length > 0
+              ? rows.join('')
+              : `<div style="padding:40px 16px;text-align:center;color:#79756b;font-size:13px">No matching files in preview</div>`
+
+          treeEl.querySelectorAll('[data-folder]').forEach((el) => {
+            el.onclick = (e) => {
+              if (e.target.closest('[data-copy]')) return
+              const id = el.getAttribute('data-folder')
+              if (expanded.has(id)) expanded.delete(id)
+              else expanded.add(id)
+              renderTree()
+            }
+          })
+
+          treeEl.querySelectorAll('[data-copy]').forEach((btn) => {
+            btn.onclick = (e) => {
+              e.stopPropagation()
+              copiedId = btn.getAttribute('data-copy')
+              renderTree()
+              setTimeout(() => {
+                copiedId = ''
+                renderTree()
+              }, 1200)
+            }
+          })
+        }
+
+        qEl.oninput = (e) => {
+          query = e.target.value
+          renderTree()
+        }
+
+        renderPills()
+        renderTree()
+      })()
+    </script>
+  </body>
+</html>

@@ -1,0 +1,222 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Terms of Use — Tessera</title>
+    <meta
+      name="description"
+      content="Terms of Use for Tessera, an open-source self-hosted multi-account Google Drive file tree and uploader."
+    />
+    <link rel="icon" type="image/png" href="./favicon.png" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,500;12..96,600;12..96,700&family=JetBrains+Mono:wght@400;500&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <style>
+      :root {
+        --bg-ink: #0d100e;
+        --bg-panel: #151917;
+        --line: rgba(244, 240, 230, 0.09);
+        --line-strong: rgba(244, 240, 230, 0.2);
+        --text: #f4f0e6;
+        --text-soft: #b3aea2;
+        --text-dim: #79756b;
+        --terra: #e06d53;
+        --font-display: 'Bricolage Grotesque', Georgia, serif;
+        --font-sans: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif;
+        --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+      }
+
+      *,
+      *::before,
+      *::after {
+        box-sizing: border-box;
+      }
+
+      body {
+        margin: 0;
+        background: var(--bg-ink);
+        color: var(--text);
+        font-family: var(--font-sans);
+        font-size: 16px;
+        line-height: 1.68;
+        -webkit-font-smoothing: antialiased;
+      }
+
+      .container {
+        max-width: 820px;
+        margin: 0 auto;
+        padding: 0 24px;
+      }
+
+      .site-nav {
+        position: sticky;
+        top: 0;
+        backdrop-filter: blur(12px);
+        background: rgba(13, 16, 14, 0.86);
+        border-bottom: 1px solid var(--line);
+      }
+
+      .nav-inner {
+        max-width: 1180px;
+        margin: 0 auto;
+        padding: 0 24px;
+        height: 64px;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+      }
+
+      .brand {
+        display: inline-flex;
+        align-items: center;
+        gap: 11px;
+        color: var(--text);
+        text-decoration: none;
+        font-family: var(--font-display);
+        font-weight: 700;
+        font-size: 19px;
+      }
+
+      .brand img {
+        width: 34px;
+        height: 34px;
+        border-radius: 8px;
+        border: 1px solid var(--line-strong);
+      }
+
+      .back-link {
+        color: var(--text-soft);
+        text-decoration: none;
+        font-size: 14px;
+      }
+
+      .back-link:hover {
+        color: var(--text);
+      }
+
+      main {
+        padding: 56px 0 88px;
+      }
+
+      .eyebrow {
+        font-family: var(--font-mono);
+        font-size: 12px;
+        letter-spacing: 0.08em;
+        text-transform: uppercase;
+        color: var(--terra);
+        margin-bottom: 10px;
+      }
+
+      h1 {
+        font-family: var(--font-display);
+        font-size: clamp(2rem, 4vw, 2.75rem);
+        line-height: 1.15;
+        margin: 0 0 12px;
+      }
+
+      .updated {
+        font-family: var(--font-mono);
+        font-size: 13px;
+        color: var(--text-dim);
+        margin-bottom: 36px;
+      }
+
+      h2 {
+        font-family: var(--font-display);
+        font-size: 1.35rem;
+        margin: 32px 0 10px;
+        color: var(--text);
+      }
+
+      p,
+      li {
+        color: var(--text-soft);
+      }
+
+      a {
+        color: var(--terra);
+      }
+
+      footer {
+        border-top: 1px solid var(--line);
+        padding: 28px 0;
+        font-size: 13.5px;
+        color: var(--text-dim);
+      }
+
+      .footer-inner {
+        max-width: 1180px;
+        margin: 0 auto;
+        padding: 0 24px;
+        display: flex;
+        flex-wrap: wrap;
+        justify-content: space-between;
+        gap: 12px;
+      }
+
+      .footer-inner a {
+        color: var(--text-soft);
+        text-decoration: none;
+        margin-left: 18px;
+      }
+
+      .footer-inner a:hover {
+        color: var(--text);
+      }
+    </style>
+  </head>
+  <body>
+    <header class="site-nav">
+      <div class="nav-inner">
+        <a href="./" class="brand">
+          <img src="./logo.png" alt="Tessera logo" />
+          <span>Tessera</span>
+        </a>
+        <a href="./" class="back-link">← Back to Overview</a>
+      </div>
+    </header>
+
+    <main class="container">
+      <div class="eyebrow">Open-Source Software Terms</div>
+      <h1>Terms of Use</h1>
+      <div class="updated">Last updated: December 2026</div>
+
+      <h2>1. Self-Hosted Open-Source Software</h2>
+      <p>
+        Tessera is free, open-source software published at
+        <a href="https://github.com/guptap504/tessera" target="_blank" rel="noopener noreferrer">github.com/guptap504/tessera</a>. You install and operate Tessera on your own hardware and remain solely responsible for securing your machine, owner password, and network access (such as Tailscale or localhost bindings).
+      </p>
+
+      <h2>2. Compliance with Google Terms</h2>
+      <p>
+        Tessera connects to Google Drive APIs using your own Google accounts. When using Tessera, you agree to comply with Google's Terms of Service and Google Drive acceptable use policies for your connected accounts.
+      </p>
+
+      <h2>3. No Warranty ("As Is")</h2>
+      <p>
+        THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE, AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES, DATA LOSS, OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT, OR OTHERWISE, ARISING FROM, OUT OF, OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+      </p>
+
+      <h2>4. Updates &amp; Source Code</h2>
+      <p>
+        Source code, releases, and issue tracking are maintained openly at
+        <a href="https://github.com/guptap504/tessera" target="_blank" rel="noopener noreferrer">github.com/guptap504/tessera</a>.
+      </p>
+    </main>
+
+    <footer>
+      <div class="footer-inner">
+        <span>Tessera · Open-Source Self-Hosted Software</span>
+        <div>
+          <a href="./">Home</a>
+          <a href="./privacy.html">Privacy Policy</a>
+          <a href="https://github.com/guptap504/tessera">GitHub</a>
+        </div>
+      </div>
+    </footer>
+  </body>
+</html>
