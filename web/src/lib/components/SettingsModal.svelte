@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from 'svelte'
+  import { onMount, untrack } from 'svelte'
   import { apiRequest, formatBytes, formatShortDate, TILE_COLORS } from '../api'
   import type {
     DriveAccount,
@@ -72,6 +72,20 @@
 
   let showManualCallback = $state(false)
   let manualCallbackUrl = $state('')
+  let advancedOpen = $state(false)
+
+  let tailscaleEndpoint = $derived.by(() => {
+    if (!tailscale.detected) return ''
+    const lastColon = tailscale.listenAddr.lastIndexOf(':')
+    const port = lastColon >= 0 ? tailscale.listenAddr.slice(lastColon + 1) || '8480' : '8480'
+    if (tailscale.ipv4 && tailscale.ipv4.length > 0) {
+      return `http://${tailscale.ipv4[0]}:${port}`
+    }
+    if (tailscale.ipv6 && tailscale.ipv6.length > 0) {
+      return `http://[${tailscale.ipv6[0]}]:${port}`
+    }
+    return ''
+  })
 
   // Account nickname/color edit state
   let editingAccountId = $state<string | null>(null)
@@ -84,7 +98,10 @@
 
   $effect(() => {
     if (initialTab === 'routing') activeTab = 'routing'
-    else if (initialTab === 'sync') activeTab = 'sync'
+    else if (initialTab === 'oauth' || initialTab === 'tailscale') {
+      activeTab = 'routing'
+      advancedOpen = true
+    } else if (initialTab === 'sync') activeTab = 'sync'
     else activeTab = 'drives'
   })
 
@@ -123,12 +140,15 @@
     }
   }
 
-  async function loadSystemSettings() {
+  async function loadSystemSettings(signal?: AbortSignal) {
     try {
       const res = await apiRequest<{ settings: SystemSettingsView; update: UpdateStatusView }>(
-        '/api/system/settings'
+        '/api/system/settings',
+        { signal }
       )
-      applySystemPayload(res)
+      if (!signal?.aborted) {
+        applySystemPayload(res)
+      }
     } catch {
       // ignore initial load error
     }
@@ -191,13 +211,11 @@
     busy = true
     errMsg = ''
     try {
-      const startVer = updateStatus.currentVersion
       const res = await apiRequest<{ update: UpdateStatusView }>('/api/system/update/apply', {
         method: 'POST',
       })
       if (res.update) updateStatus = res.update
       updateWatchActive = true
-      watchForRestart(startVer)
     } catch (err: any) {
       errMsg = err.message
     } finally {
@@ -205,37 +223,59 @@
     }
   }
 
-  function watchForRestart(previousVersion: string) {
+  $effect(() => {
+    if (!updateWatchActive) return
+
+    const baselineVersion = untrack(() => updateStatus.currentVersion)
+    let active = true
+    let polling = false
     let ticks = 0
+    let reloadTimeout: ReturnType<typeof setTimeout> | null = null
+
     const timer = setInterval(async () => {
+      if (!active || polling) return
+      polling = true
       ticks++
       if (ticks > 90) {
         clearInterval(timer)
         updateWatchActive = false
+        polling = false
         return
       }
       try {
         const health = await apiRequest<{ status: string; version?: string }>('/api/health')
-        if (health.version && health.version !== previousVersion) {
+        if (!active) return
+        if (health.version && health.version !== baselineVersion) {
           clearInterval(timer)
           flashNotice(`Updated to ${health.version}! Reloading…`)
-          setTimeout(() => window.location.reload(), 700)
+          reloadTimeout = setTimeout(() => window.location.reload(), 700)
           return
         }
         const res = await apiRequest<{ settings: SystemSettingsView; update: UpdateStatusView }>(
           '/api/system/settings'
         )
+        if (!active) return
         applySystemPayload(res)
-        if (!res.update.updating && res.update.lastError) {
+        if (!res.update.updating) {
           clearInterval(timer)
           updateWatchActive = false
-          errMsg = res.update.lastError
+          if (res.update.lastError) {
+            errMsg = res.update.lastError
+          }
         }
       } catch {
         // Server may be mid-restart via syscall.Exec; keep polling until it comes right back
+      } finally {
+        polling = false
       }
     }, 1200)
-  }
+
+    return () => {
+      active = false
+      clearInterval(timer)
+      if (reloadTimeout) clearTimeout(reloadTimeout)
+    }
+  })
 
   function formatRelativeCountdown(iso?: string): string {
     if (!iso) return ''
@@ -250,11 +290,16 @@
   }
 
   onMount(() => {
-    void loadSystemSettings()
+    const ctrl = new AbortController()
+    void loadSystemSettings(ctrl.signal)
 
-    apiRequest<OAuthConfigView>('/api/oauth/config')
+    apiRequest<OAuthConfigView>('/api/oauth/config', { signal: ctrl.signal })
       .then((cfg) => {
+        if (ctrl.signal.aborted) return
         oauthConfigured = cfg.configured
+        if (!cfg.configured) {
+          advancedOpen = true
+        }
         hasBuiltinOAuth = Boolean(cfg.hasBuiltin)
         usingBuiltinOAuth = Boolean(cfg.usingBuiltin)
         hasClientSecret = cfg.hasClientSecret
@@ -265,11 +310,7 @@
       })
       .catch(() => undefined)
 
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose()
-    }
-    window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
+    return () => ctrl.abort()
   })
 
   function flashNotice(msg: string) {
@@ -824,7 +865,7 @@
         </div>
 
         <!-- Admin / Technical Details safely tucked out of everyday view -->
-        <details class="adv-details" open={!oauthConfigured}>
+        <details class="adv-details" bind:open={advancedOpen}>
           <summary>Advanced setup & backup</summary>
           <div class="adv-body">
             <div class="adv-row">
@@ -839,8 +880,8 @@
               <div>
                 <strong>Remote Access (Tailscale)</strong>
                 <p class="subtext">
-                  {#if tailscale.detected}
-                    Active on <code>http://{tailscale.ipv4[0]}:8480</code>
+                  {#if tailscaleEndpoint}
+                    Active on <code>{tailscaleEndpoint}</code>
                   {:else}
                     Listening on <code>{tailscale.listenAddr}</code>
                   {/if}

@@ -1,5 +1,4 @@
 <script lang="ts">
-  import { onMount } from 'svelte'
   import { driveUrlForFile, formatBytes, formatShortDate } from '../api'
   import type { FileItem } from '../types'
 
@@ -54,27 +53,47 @@
     return 'external'
   })
 
-  onMount(() => {
-    if (previewKind === 'text' && file.sizeBytes <= 512 * 1024) {
-      textLoading = true
-      fetch(previewUrl, { credentials: 'same-origin' })
-        .then((r) => r.text())
-        .then((txt) => {
-          textContent = txt
-        })
-        .catch(() => {
-          textContent = 'Could not load preview.'
-        })
-        .finally(() => {
-          textLoading = false
-        })
+  $effect(() => {
+    const kind = previewKind
+    const url = previewUrl
+    const size = file.sizeBytes
+
+    if (kind !== 'text') {
+      textContent = ''
+      textLoading = false
+      return
+    }
+    if (size > 512 * 1024) {
+      textContent = 'Text file exceeds 512 KB inline preview limit — use Download or Open in Drive.'
+      textLoading = false
+      return
     }
 
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose()
-    }
-    window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
+    const ctrl = new AbortController()
+    textContent = ''
+    textLoading = true
+
+    fetch(url, { credentials: 'same-origin', signal: ctrl.signal })
+      .then((r) => {
+        if (!r.ok) throw new Error(`HTTP ${r.status}`)
+        return r.text()
+      })
+      .then((txt) => {
+        if (!ctrl.signal.aborted) {
+          textContent = txt
+        }
+      })
+      .catch((err: any) => {
+        if (err?.name === 'AbortError' || ctrl.signal.aborted) return
+        textContent = 'Could not load preview.'
+      })
+      .finally(() => {
+        if (!ctrl.signal.aborted) {
+          textLoading = false
+        }
+      })
+
+    return () => ctrl.abort()
   })
 </script>
 

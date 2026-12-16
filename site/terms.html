@@ -3,11 +3,28 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Terms of Use — Tessera</title>
+    <title>Terms of Use: Self-Hosted Open-Source Software | Tessera</title>
     <meta
       name="description"
-      content="Terms of Use for Tessera, an open-source self-hosted multi-account Google Drive file tree and uploader."
+      content="Terms of Use and open-source license terms for Tessera, a self-hosted multi-account Google Drive file tree and uploader for macOS, Windows, and Linux."
     />
+    <link rel="canonical" href="https://guptap504.github.io/tessera/terms.html" />
+    <meta property="og:site_name" content="Tessera" />
+    <meta property="og:type" content="website" />
+    <meta property="og:url" content="https://guptap504.github.io/tessera/terms.html" />
+    <meta property="og:title" content="Terms of Use: Self-Hosted Open-Source Software | Tessera" />
+    <meta
+      property="og:description"
+      content="Terms of Use and open-source license terms for Tessera, a self-hosted multi-account Google Drive file tree and uploader for macOS, Windows, and Linux."
+    />
+    <meta property="og:image" content="https://guptap504.github.io/tessera/og-card.png" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="Terms of Use: Self-Hosted Open-Source Software | Tessera" />
+    <meta
+      name="twitter:description"
+      content="Terms of Use and open-source license terms for Tessera, a self-hosted multi-account Google Drive file tree and uploader for macOS, Windows, and Linux."
+    />
+    <meta name="twitter:image" content="https://guptap504.github.io/tessera/og-card.png" />
     <link rel="icon" type="image/png" href="./favicon.png" />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -74,6 +91,7 @@
         display: inline-flex;
         align-items: center;
         gap: 11px;
+        min-height: 44px;
         color: var(--text);
         text-decoration: none;
         font-family: var(--font-display);
@@ -89,6 +107,10 @@
       }
 
       .back-link {
+        display: inline-flex;
+        align-items: center;
+        min-height: 44px;
+        padding: 0 6px;
         color: var(--text-soft);
         text-decoration: none;
         font-size: 14px;
@@ -139,6 +161,7 @@
 
       a {
         color: var(--terra);
+        overflow-wrap: anywhere;
       }
 
       footer {
@@ -154,14 +177,19 @@
         padding: 0 24px;
         display: flex;
         flex-wrap: wrap;
+        align-items: center;
         justify-content: space-between;
         gap: 12px;
       }
 
       .footer-inner a {
+        display: inline-flex;
+        align-items: center;
+        min-height: 44px;
+        padding: 0 6px;
         color: var(--text-soft);
         text-decoration: none;
-        margin-left: 18px;
+        margin-left: 10px;
       }
 
       .footer-inner a:hover {
@@ -173,7 +201,7 @@
     <header class="site-nav">
       <div class="nav-inner">
         <a href="./" class="brand">
-          <img src="./logo.png" alt="Tessera logo" />
+          <img src="./favicon.png" alt="Tessera logo" width="34" height="34" />
           <span>Tessera</span>
         </a>
         <a href="./" class="back-link">← Back to Overview</a>

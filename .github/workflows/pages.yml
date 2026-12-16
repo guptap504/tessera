@@ -29,12 +29,31 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Setup GitHub Pages
+        id: pages
         uses: actions/configure-pages@v5
+
+      - name: Stamp live canonical base URL into static site
+        env:
+          CUSTOM_SITE_URL: ${{ vars.PUBLIC_SITE_URL }}
+          PAGES_BASE_URL: ${{ steps.pages.outputs.base_url }}
+        run: |
+          rm -rf /tmp/site-dist
+          cp -R ./site /tmp/site-dist
+          RAW_BASE="${CUSTOM_SITE_URL:-$PAGES_BASE_URL}"
+          BASE="${RAW_BASE%/}"
+          if [ -n "$BASE" ]; then
+            sed -i "s|https://guptap504.github.io/tessera|$BASE|g" \
+              /tmp/site-dist/index.html \
+              /tmp/site-dist/privacy.html \
+              /tmp/site-dist/terms.html \
+              /tmp/site-dist/robots.txt \
+              /tmp/site-dist/sitemap.xml
+          fi
 
       - name: Upload static site artifact
         uses: actions/upload-pages-artifact@v3
         with:
-          path: './site'
+          path: '/tmp/site-dist'
 
       - name: Deploy to GitHub Pages
         id: deployment

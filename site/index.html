@@ -3,18 +3,34 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Tessera — All Your Google Drives in One Clean File Tree</title>
+    <title>Tessera: Combine &amp; Search Multiple Google Drive Accounts</title>
     <meta
       name="description"
-      content="Single-binary Go + Svelte web app that unifies multiple Google Drive accounts into one fast, searchable file tree—with zero local file downloads and native Tailscale access for phones & tablets."
+      content="Combine multiple Google Drive accounts into one searchable file tree. Self-hosted single binary with 1M-file fuzzy search, zero local downloads, and Tailscale."
     />
-    <meta property="og:title" content="Tessera — Unified Multi-Account Google Drive Tree" />
+    <link rel="canonical" href="https://guptap504.github.io/tessera/" />
+
+    <meta property="og:site_name" content="Tessera" />
+    <meta property="og:type" content="website" />
+    <meta property="og:url" content="https://guptap504.github.io/tessera/" />
+    <meta property="og:title" content="Tessera: Combine &amp; Search Multiple Google Drive Accounts" />
     <meta
       property="og:description"
-      content="See every folder and file across all your 15 GB Google Drives in one responsive tree. Single executable, metadata-only indexing, Tailscale-ready."
+      content="Browse and fuzzy-search every folder and file across all your 15 GB Google Drives in one self-hosted tree. Metadata-only indexing, single binary, Tailscale-ready."
     />
-    <meta property="og:image" content="https://guptap504.github.io/tessera/logo.png" />
-    <meta property="og:type" content="website" />
+    <meta property="og:image" content="https://guptap504.github.io/tessera/og-card.png" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta property="og:image:alt" content="Tessera unified multi-account Google Drive file tree" />
+
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="Tessera: Combine &amp; Search Multiple Google Drive Accounts" />
+    <meta
+      name="twitter:description"
+      content="Browse and fuzzy-search every folder and file across all your 15 GB Google Drives in one self-hosted tree. Metadata-only indexing, single binary, Tailscale-ready."
+    />
+    <meta name="twitter:image" content="https://guptap504.github.io/tessera/og-card.png" />
+
     <link rel="icon" type="image/png" href="./favicon.png" />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -22,6 +38,84 @@
       href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,500;12..96,600;12..96,700&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"
       rel="stylesheet"
     />
+
+    <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@graph": [
+          {
+            "@type": "SoftwareApplication",
+            "name": "Tessera",
+            "url": "https://guptap504.github.io/tessera/",
+            "description": "Self-hosted single-binary web application built with Go and Svelte 5 that combines multiple Google Drive accounts into one searchable file tree with zero local file downloads and native Tailscale support.",
+            "applicationCategory": "UtilitiesApplication",
+            "operatingSystem": "macOS, Windows, Linux",
+            "softwareVersion": "0.2.1",
+            "downloadUrl": "https://github.com/guptap504/tessera/releases/latest",
+            "image": "https://guptap504.github.io/tessera/og-card.png",
+            "offers": {
+              "@type": "Offer",
+              "price": "0",
+              "priceCurrency": "USD"
+            },
+            "featureList": [
+              "Unified multi-account Google Drive folder and file tree",
+              "Multi-core fzf extended fuzzy search across 1,000,000+ indexed files",
+              "Metadata-only Google Drive indexing with zero local file downloads",
+              "Zero-buffer O(1) RAM streaming uploads with free-space routing",
+              "Scheduled background Drive sync and SHA-256 verified self-updates",
+              "Private Tailscale mesh access for phones, tablets, and desktops"
+            ]
+          },
+          {
+            "@type": "FAQPage",
+            "mainEntity": [
+              {
+                "@type": "Question",
+                "name": "Does Tessera download all my Google Drive files onto my computer?",
+                "acceptedAnswer": {
+                  "@type": "Answer",
+                  "text": "No. Tessera indexes folder hierarchy, file names, MIME types, sizes, quotas, and Google Drive web links using Google's metadata-only OAuth scope (drive.metadata.readonly). Pre-existing file contents stay in Google Drive and consume zero local disk space."
+                }
+              },
+              {
+                "@type": "Question",
+                "name": "How are my Google OAuth tokens and passwords stored?",
+                "acceptedAnswer": {
+                  "@type": "Answer",
+                  "text": "OAuth access and refresh tokens are encrypted at rest with AES-256-GCM using a local 256-bit master.key (0600 permissions) inside your machine's data folder. Your local web password is hashed with Argon2id, and zero telemetry or user data is ever sent to any external server other than official Google Drive APIs."
+                }
+              },
+              {
+                "@type": "Question",
+                "name": "How many Google Drive accounts and files can Tessera search?",
+                "acceptedAnswer": {
+                  "@type": "Answer",
+                  "text": "You can connect as many personal or Workspace Google Drive accounts as you need. Tessera uses a pointer-free in-memory Compressed Sparse Row (CSR) index and multi-core fzf matcher capable of fuzzy-searching 1,000,000+ files in a few milliseconds with virtualized scrolling."
+                }
+              },
+              {
+                "@type": "Question",
+                "name": "Can I run Tessera on a Raspberry Pi, Mac mini, or Linux home server?",
+                "acceptedAnswer": {
+                  "@type": "Answer",
+                  "text": "Yes. Prebuilt static binaries are published for Linux (x86_64 and ARM64), macOS (Apple Silicon and Intel), and Windows (x64 and ARM64). Running tessera service install registers an automatic background service via systemd, launchd, or Windows Task Scheduler and adds tessera to your PATH."
+                }
+              },
+              {
+                "@type": "Question",
+                "name": "How do I access Tessera from my phone or tablet?",
+                "acceptedAnswer": {
+                  "@type": "Answer",
+                  "text": "Install Tessera with the -tailscale flag (tessera service install -tailscale). Tessera binds to your Tailscale network interface and rejects requests outside your private Tailnet and localhost, letting you open your unified file tree in any mobile browser without exposing ports to the public internet."
+                }
+              }
+            ]
+          }
+        ]
+      }
+    </script>
+
     <style>
       :root {
         --bg-ink: #0d100e;
@@ -69,7 +163,12 @@
           radial-gradient(ellipse 55% 38% at 85% 6%, rgba(60, 174, 163, 0.09), transparent 65%);
       }
 
-      /* Subtle architectural dot grid on hero backdrop */
+      code {
+        font-family: var(--font-mono);
+        font-size: 0.9em;
+        overflow-wrap: anywhere;
+      }
+
       .grid-bg {
         background-image: radial-gradient(rgba(244, 240, 230, 0.065) 1px, transparent 1px);
         background-size: 24px 24px;
@@ -98,7 +197,7 @@
       }
 
       .nav-inner {
-        height: 64px;
+        min-height: 64px;
         display: flex;
         align-items: center;
         justify-content: space-between;
@@ -109,6 +208,7 @@
         display: inline-flex;
         align-items: center;
         gap: 11px;
+        min-height: 44px;
         text-decoration: none;
         color: var(--text);
       }
@@ -130,10 +230,14 @@
       .nav-links {
         display: flex;
         align-items: center;
-        gap: 22px;
+        gap: 14px;
       }
 
       .nav-links a {
+        display: inline-flex;
+        align-items: center;
+        min-height: 44px;
+        padding: 0 8px;
         color: var(--text-soft);
         text-decoration: none;
         font-size: 14px;
@@ -183,12 +287,6 @@
       .btn-primary:hover {
         background: linear-gradient(180deg, #f08d74 0%, #df694d 100%);
         color: #14100e;
-      }
-
-      .btn-sm {
-        min-height: 36px;
-        padding: 0 14px;
-        font-size: 13.5px;
       }
 
       /* Hero Section */
@@ -244,7 +342,7 @@
         font-size: 17px;
         color: var(--text-soft);
         margin: 0 0 28px;
-        max-width: 500px;
+        max-width: 510px;
       }
 
       .cta-group {
@@ -255,17 +353,21 @@
       }
 
       .os-note {
-        margin-top: 12px;
-        font-size: 12.5px;
+        margin-top: 10px;
+        font-size: 13px;
         color: var(--text-dim);
       }
       .os-note a {
+        display: inline-flex;
+        align-items: center;
+        min-height: 44px;
+        padding: 0 4px;
         color: var(--text-soft);
         text-underline-offset: 3px;
       }
 
       .hero-specs {
-        margin-top: 30px;
+        margin-top: 24px;
         padding-top: 22px;
         border-top: 1px solid var(--line);
         display: grid;
@@ -330,14 +432,14 @@
 
       .demo-search {
         width: 100%;
-        height: 34px;
-        padding: 0 11px;
+        min-height: 44px;
+        padding: 0 12px;
         border-radius: 7px;
         border: 1px solid var(--line-strong);
         background: #0b0d0c;
         color: var(--text);
         font-family: inherit;
-        font-size: 13.5px;
+        font-size: 14px;
         outline: none;
       }
       .demo-search:focus {
@@ -355,13 +457,13 @@
       }
 
       .demo-pill {
-        height: 27px;
-        padding: 0 10px;
+        min-height: 36px;
+        padding: 0 11px;
         border-radius: 999px;
         border: 1px solid var(--line);
         background: #0f1210;
         color: var(--text-soft);
-        font-size: 11.5px;
+        font-size: 12px;
         font-weight: 500;
         display: inline-flex;
         align-items: center;
@@ -384,7 +486,7 @@
       .demo-head,
       .demo-row {
         display: grid;
-        grid-template-columns: minmax(150px, 1fr) 175px 68px 54px;
+        grid-template-columns: minmax(150px, 1fr) 175px 68px 58px;
         align-items: center;
         column-gap: 10px;
         padding: 0 12px;
@@ -408,7 +510,7 @@
       }
 
       .demo-row {
-        min-height: 34px;
+        min-height: 38px;
         border-bottom: 1px solid rgba(244, 240, 230, 0.045);
         font-size: 13px;
         cursor: pointer;
@@ -466,7 +568,8 @@
       }
       .d-copy {
         justify-self: end;
-        height: 23px;
+        min-height: 28px;
+        min-width: 48px;
         padding: 0 8px;
         border-radius: 5px;
         border: 1px solid var(--line);
@@ -498,14 +601,14 @@
         color: var(--text-dim);
       }
 
-      /* Problem / Why Section */
+      /* Sections */
       .section {
         padding: 72px 0;
         border-top: 1px solid var(--line);
       }
 
       .section-head {
-        max-width: 640px;
+        max-width: 660px;
         margin-bottom: 40px;
       }
 
@@ -534,7 +637,7 @@
 
       .pillars {
         display: grid;
-        grid-template-columns: repeat(auto-fit, minmax(255px, 1fr));
+        grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
         gap: 18px;
       }
 
@@ -565,6 +668,59 @@
         margin: 0;
         color: var(--text-soft);
         font-size: 14.5px;
+      }
+
+      /* Comparison Table */
+      .compare-wrap {
+        overflow-x: auto;
+        border: 1px solid var(--line);
+        border-radius: 14px;
+        background: var(--bg-panel);
+      }
+
+      .compare-table {
+        width: 100%;
+        border-collapse: collapse;
+        min-width: 580px;
+        font-size: 14.5px;
+      }
+
+      .compare-table th,
+      .compare-table td {
+        padding: 15px 18px;
+        text-align: left;
+        border-bottom: 1px solid var(--line);
+      }
+
+      .compare-table tr:last-child td {
+        border-bottom: 0;
+      }
+
+      .compare-table th {
+        font-family: var(--font-display);
+        font-size: 15px;
+        font-weight: 700;
+        color: var(--text);
+        background: #131715;
+      }
+
+      .compare-table th.col-tessera,
+      .compare-table td.col-tessera {
+        background: rgba(224, 109, 83, 0.08);
+      }
+
+      .compare-table td {
+        color: var(--text-soft);
+      }
+
+      .compare-table td:first-child {
+        font-weight: 600;
+        color: var(--text);
+      }
+
+      .compare-table td.col-tessera {
+        color: var(--text);
+        font-weight: 600;
       }
 
       /* 3-Step Service Setup */
@@ -661,6 +817,60 @@
         color: var(--text-soft);
       }
 
+      /* FAQ Accordion */
+      .faq-list {
+        display: flex;
+        flex-direction: column;
+        gap: 12px;
+        max-width: 860px;
+      }
+
+      .faq-item {
+        background: var(--bg-panel);
+        border: 1px solid var(--line);
+        border-radius: 12px;
+        overflow: hidden;
+      }
+
+      .faq-item summary {
+        min-height: 52px;
+        padding: 15px 20px;
+        cursor: pointer;
+        font-family: var(--font-display);
+        font-size: 17px;
+        font-weight: 600;
+        color: var(--text);
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        list-style: none;
+      }
+
+      .faq-item summary::-webkit-details-marker {
+        display: none;
+      }
+
+      .faq-item summary::after {
+        content: '+';
+        font-family: var(--font-mono);
+        font-size: 18px;
+        color: var(--terra);
+        flex-shrink: 0;
+      }
+
+      .faq-item[open] summary::after {
+        content: '−';
+      }
+
+      .faq-item p {
+        margin: 0;
+        padding: 0 20px 18px;
+        color: var(--text-soft);
+        font-size: 15px;
+        line-height: 1.62;
+      }
+
       /* Footer */
       .site-footer {
         border-top: 1px solid var(--line);
@@ -677,13 +887,23 @@
         flex-wrap: wrap;
       }
 
+      .footer-meta {
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+      }
+
       .footer-links {
         display: flex;
-        gap: 20px;
+        gap: 14px;
         flex-wrap: wrap;
       }
 
       .footer-links a {
+        display: inline-flex;
+        align-items: center;
+        min-height: 44px;
+        padding: 0 6px;
         color: var(--text-soft);
         text-decoration: none;
       }
@@ -704,9 +924,20 @@
         .nav-links a.hide-sm {
           display: none;
         }
+        .demo-pill {
+          min-height: 44px;
+          padding: 0 13px;
+        }
+        .d-copy {
+          min-height: 44px;
+          min-width: 48px;
+        }
+        .demo-row {
+          min-height: 46px;
+        }
         .demo-head,
         .demo-row {
-          grid-template-columns: minmax(130px, 1fr) 130px 54px;
+          grid-template-columns: minmax(125px, 1fr) 125px 52px;
         }
         .d-size,
         .demo-head .h-size {
@@ -722,13 +953,15 @@
     <header class="site-nav">
       <div class="container nav-inner">
         <a href="./" class="brand">
-          <img src="./logo.png" alt="Tessera logo" />
+          <img src="./favicon.png" alt="Tessera logo" width="34" height="34" />
           <span class="brand-name">Tessera</span>
         </a>
-        <nav class="nav-links">
-          <a href="#features" class="hide-sm">How It Works</a>
-          <a href="#install" class="hide-sm">Service Setup</a>
+        <nav class="nav-links" aria-label="Primary">
+          <a href="#features" class="hide-sm">Features</a>
+          <a href="#compare" class="hide-sm">Compare</a>
+          <a href="#install" class="hide-sm">Setup</a>
           <a href="#downloads">Downloads</a>
+          <a href="#faq" class="hide-sm">FAQ</a>
           <a href="https://github.com/guptap504/tessera" target="_blank" rel="noopener noreferrer">
             GitHub ↗
           </a>
@@ -747,12 +980,12 @@
                 <i style="background: var(--ochre)"></i>
                 <i style="background: var(--sage)"></i>
               </span>
-              <span>Go + Svelte 5 · Single Self-Hosted Executable</span>
+              <span>v0.2.1 · Go + Svelte 5 · Single Self-Hosted Binary</span>
             </div>
 
             <h1>All your Google Drives, in <em>one</em> calm file tree.</h1>
             <p class="hero-lead">
-              Connect multiple 15 GB Google accounts and browse every existing folder and file in one searchable view—knowing immediately which email owns each file, with zero local file downloads.
+              Connect multiple 15 GB Google Drive accounts and fuzzy-search up to a million folders and files in one unified view. See immediately which email owns each file, with zero local file downloads.
             </p>
 
             <div class="cta-group">
@@ -773,17 +1006,17 @@
               </a>
             </div>
             <div class="os-note" id="os-subnote">
-              Prebuilt ~4.5 MB single binaries for <a href="#downloads">macOS, Windows, and Linux</a>.
+              Prebuilt single binaries for <a href="#downloads">macOS, Windows, and Linux</a>.
             </div>
 
             <div class="hero-specs">
               <div>
-                <div class="spec-val mono">0 bytes</div>
-                <div class="spec-lbl">Downloaded to index Drives</div>
+                <div class="spec-val mono">1M+ files</div>
+                <div class="spec-lbl">Multi-core fzf search</div>
               </div>
               <div>
-                <div class="spec-val mono">1 binary</div>
-                <div class="spec-lbl">Embedded UI + SQLite vault</div>
+                <div class="spec-val mono">0 bytes</div>
+                <div class="spec-lbl">Downloaded to index Drives</div>
               </div>
               <div>
                 <div class="spec-val mono">Tailscale</div>
@@ -796,7 +1029,7 @@
           <div class="demo-window" aria-label="Interactive Tessera file tree preview">
             <div class="win-chrome">
               <div class="win-dots"><span></span><span></span><span></span></div>
-              <span class="mono">Interactive Preview — Try clicking folders or searching</span>
+              <span class="mono">Interactive Preview: Click folders or filter</span>
             </div>
 
             <div class="demo-toolbar">
@@ -804,9 +1037,14 @@
                 id="demo-q"
                 class="demo-search"
                 type="search"
+                aria-label="Filter interactive preview files"
                 placeholder="Search files, folders, or @gmail.com…"
               />
-              <div class="demo-pills" id="demo-pills"></div>
+              <div class="demo-pills" id="demo-pills">
+                <button class="demo-pill active" type="button">All Accounts (9)</button>
+                <button class="demo-pill" type="button"><i style="background:#E06D53"></i>rajesh.home@gmail.com</button>
+                <button class="demo-pill" type="button"><i style="background:#3CAEA3"></i>rajesh.docs02@gmail.com</button>
+              </div>
             </div>
 
             <div class="demo-head">
@@ -816,11 +1054,39 @@
               <div style="text-align: right">Link</div>
             </div>
 
-            <div class="demo-list" id="demo-tree"></div>
+            <div class="demo-list" id="demo-tree">
+              <div class="demo-row">
+                <div class="d-name">
+                  <span class="mono" style="width:12px;color:#79756b">▾</span>
+                  <span style="color:#e2b354">📁</span>
+                  <span class="txt d-folder">Property &amp; Tax Records</span>
+                  <span class="d-count mono">3</span>
+                </div>
+                <div class="d-acc mono">
+                  <i class="d-dot" style="background:#3CAEA3"></i>
+                  <span>rajesh.docs02@gmail.com +1</span>
+                </div>
+                <div class="d-size mono">-</div>
+                <button class="d-copy" type="button">Copy</button>
+              </div>
+              <div class="demo-row">
+                <div class="d-name" style="padding-left:20px">
+                  <span style="width:12px"></span>
+                  <span style="opacity:0.65">📄</span>
+                  <span class="txt">ITR-Acknowledgement-2025.pdf</span>
+                </div>
+                <div class="d-acc mono">
+                  <i class="d-dot" style="background:#3CAEA3"></i>
+                  <span>rajesh.docs02@gmail.com</span>
+                </div>
+                <div class="d-size mono">1.4 MB</div>
+                <button class="d-copy" type="button">Copy</button>
+              </div>
+            </div>
 
             <div class="demo-foot mono">
               <span>23.4 GB used of 45.0 GB (3 accounts)</span>
-              <span>0ms instant tree filter</span>
+              <span>Multi-core fzf index</span>
             </div>
           </div>
         </div>
@@ -829,45 +1095,124 @@
       <section id="features" class="section">
         <div class="container">
           <div class="section-head">
-            <div class="eyebrow">Built for Real Families &amp; Home Servers</div>
+            <div class="eyebrow">Built for Families, Developers &amp; Home Servers</div>
             <h2>No clutter. No Docker stack. Just your files.</h2>
             <p>
-              Designed so anyone in the family can open a bookmark on their phone, iPad, or laptop, type a word, and jump straight to the right Google Drive file.
+              Open a bookmark on your phone, tablet, or laptop, type a few letters, and jump straight to the right file across all your Google Drive accounts.
             </p>
           </div>
 
           <div class="pillars">
             <article class="pillar-card">
               <div class="pillar-bar" style="background: var(--terra)"></div>
-              <h3>Metadata-Only Existing View</h3>
+              <h3>1M-File fzf Fuzzy Search</h3>
               <p>
-                Indexes your existing folders and files using Google's metadata-only scope (<code>drive.metadata.readonly</code>). Your personal files stay in Google Drive and are never downloaded onto the host disk.
+                Search a million indexed files in milliseconds using full <code>fzf</code> extended syntax (<code>'exact</code>, <code>^prefix</code>, <code>.pdf$</code>, <code>!exclude</code>, and <code>OR</code> groups) over a pointer-free in-memory index.
               </p>
             </article>
 
             <article class="pillar-card">
               <div class="pillar-bar" style="background: var(--teal)"></div>
-              <h3>Email-First Account Clarity</h3>
+              <h3>Metadata-Only Existing View</h3>
               <p>
-                People often create several Google accounts under the exact same name. Every folder row, file row, filter pill, and upload selector displays the exact email address and color dot.
+                Indexes existing folders and files using Google's metadata-only scope (<code>drive.metadata.readonly</code>). Your personal files stay in Google Drive and never fill up your local disk.
               </p>
             </article>
 
             <article class="pillar-card">
               <div class="pillar-bar" style="background: var(--ochre)"></div>
-              <h3>Direct Streaming Uploads</h3>
+              <h3>Email-First Account Clarity</h3>
               <p>
-                Drop a file to stream it straight through Go into Google Drive with constant <code>O(1)</code> memory—automatically picking the account with the most free space or targeting an email you choose.
+                Many families and power users manage several 15 GB Google accounts under the same display name. Every folder row, file row, filter chip, and upload target shows the exact email and color badge.
               </p>
             </article>
 
             <article class="pillar-card">
               <div class="pillar-bar" style="background: var(--sage)"></div>
-              <h3>Phone &amp; Tablet Friendly over Tailscale</h3>
+              <h3>Zero-Buffer Streaming Uploads</h3>
               <p>
-                Run with <code>-tailscale</code> to restrict access strictly to your private Tailnet and localhost. Responsive touch rows make copying links or opening files effortless on mobile.
+                Stream multi-gigabyte uploads directly into Google Drive's resumable API with constant <code>O(1)</code> RAM. Automatically pick the Drive with the most free space, rotate accounts, or choose an email explicitly.
               </p>
             </article>
+
+            <article class="pillar-card">
+              <div class="pillar-bar" style="background: var(--terra)"></div>
+              <h3>Hourly Auto-Sync &amp; Self-Updates</h3>
+              <p>
+                Non-blocking background Drive sync keeps quotas and newly added files fresh automatically, while optional SHA-256 verified updates keep your binary current from GitHub Releases.
+              </p>
+            </article>
+
+            <article class="pillar-card">
+              <div class="pillar-bar" style="background: var(--teal)"></div>
+              <h3>Phone &amp; Tablet Ready over Tailscale</h3>
+              <p>
+                Pass <code>-tailscale</code> to restrict access strictly to your private Tailnet and localhost. Virtualized touch-friendly rows make copying Drive links or previewing files fast on iOS and Android.
+              </p>
+            </article>
+          </div>
+        </div>
+      </section>
+
+      <section id="compare" class="section">
+        <div class="container">
+          <div class="section-head">
+            <div class="eyebrow">Why Tessera</div>
+            <h2>Built specifically for multi-account browsing.</h2>
+            <p>
+              Desktop sync clients mirror gigabytes to your local drive, and CLI mounts weren't built for non-technical family members on a phone.
+            </p>
+          </div>
+
+          <div class="compare-wrap">
+            <table class="compare-table">
+              <thead>
+                <tr>
+                  <th>Capability</th>
+                  <th class="col-tessera">Tessera</th>
+                  <th>Google Drive for Desktop</th>
+                  <th>rclone / FUSE Mounts</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td>Unlimited Google accounts in one tree</td>
+                  <td class="col-tessera">Yes (unified folder &amp; file view)</td>
+                  <td>Limited (4-account cap, separate mounts)</td>
+                  <td>Manual union remotes</td>
+                </tr>
+                <tr>
+                  <td>Local disk space used to index files</td>
+                  <td class="col-tessera">0 bytes (metadata-only SQLite)</td>
+                  <td>Caches &amp; syncs file contents locally</td>
+                  <td>VFS cache on read</td>
+                </tr>
+                <tr>
+                  <td>Instant fuzzy search across 1M+ files</td>
+                  <td class="col-tessera">Built-in multi-core fzf (&lt; 5 ms)</td>
+                  <td>OS Spotlight / Explorer dependent</td>
+                  <td>Slow directory traversal</td>
+                </tr>
+                <tr>
+                  <td>Shows owning email on every row</td>
+                  <td class="col-tessera">Color badge + full email per item</td>
+                  <td>Separate top-level folders</td>
+                  <td>Hidden behind union path</td>
+                </tr>
+                <tr>
+                  <td>Mobile &amp; tablet browser UI via Tailscale</td>
+                  <td class="col-tessera">Built-in responsive web UI</td>
+                  <td>Desktop OS only</td>
+                  <td>Requires third-party web frontend</td>
+                </tr>
+                <tr>
+                  <td>Deployment footprint</td>
+                  <td class="col-tessera">1 static binary + 1 service command</td>
+                  <td>Heavy desktop installer</td>
+                  <td>CLI config + custom systemd units</td>
+                </tr>
+              </tbody>
+            </table>
           </div>
         </div>
       </section>
@@ -878,7 +1223,7 @@
             <div class="eyebrow">Run as a Background Service</div>
             <h2>Up and running in three steps.</h2>
             <p>
-              Tessera includes a built-in service installer for macOS (<code>launchd</code>), Linux (<code>systemd</code>), and Windows (windowless background task)—so it starts automatically whenever the computer turns on.
+              Tessera ships with a built-in service installer for macOS (<code>launchd</code>), Linux (<code>systemd</code>), and Windows (Task Scheduler), plus automatic user <code>PATH</code> registration.
             </p>
           </div>
 
@@ -886,21 +1231,21 @@
             <div class="step-box">
               <div class="step-num mono">01</div>
               <h3>Download Single Executable</h3>
-              <p>Grab the archive for your computer below. Everything—web UI, database engine, and Google sign-in—is packed inside one ~4.5 MB binary.</p>
+              <p>Grab the prebuilt archive for your OS below. The Svelte 5 web UI, pure-Go SQLite engine, and OAuth flow are embedded inside one binary.</p>
               <div class="cmd-snippet mono">tar -xzf tessera-macos-arm64.tar.gz</div>
             </div>
 
             <div class="step-box">
               <div class="step-num mono">02</div>
               <h3>Install Background Service</h3>
-              <p>Copies Tessera into your system application directory and enables automatic startup on boot (add <code>-tailscale</code> for phone/tablet access).</p>
+              <p>Copies Tessera to your permanent OS application folder, adds <code>tessera</code> to your <code>PATH</code>, and enables startup on boot.</p>
               <div class="cmd-snippet mono">./tessera service install -tailscale</div>
             </div>
 
             <div class="step-box">
               <div class="step-num mono">03</div>
               <h3>Connect Your Google Accounts</h3>
-              <p>Open <code>http://localhost:8480</code> (or your Tailscale IP), set a local password, and tap <strong>+ Add Google Account</strong> for each Drive.</p>
+              <p>Open <code>http://localhost:8480</code> (or your Tailscale IP), create your local password, and tap <strong>+ Add Google Account</strong> for each Drive.</p>
               <div class="cmd-snippet mono">http://localhost:8480</div>
             </div>
           </div>
@@ -986,14 +1331,66 @@
           </div>
         </div>
       </section>
+
+      <section id="faq" class="section">
+        <div class="container">
+          <div class="section-head">
+            <div class="eyebrow">Questions &amp; Security</div>
+            <h2>Frequently asked questions.</h2>
+            <p>
+              How Tessera protects your credentials, indexes large Google Drive pools, and runs privately on your own hardware.
+            </p>
+          </div>
+
+          <div class="faq-list">
+            <details class="faq-item" open>
+              <summary>Does Tessera download all my Google Drive files onto my computer?</summary>
+              <p>
+                No. Tessera indexes folder hierarchy, file names, MIME types, sizes, quotas, and Google Drive web links using Google's metadata-only OAuth scope (<code>drive.metadata.readonly</code>). Pre-existing file contents stay in Google Drive and consume zero local disk space.
+              </p>
+            </details>
+
+            <details class="faq-item">
+              <summary>How are my Google OAuth tokens and passwords stored?</summary>
+              <p>
+                OAuth access and refresh tokens are encrypted at rest with <code>AES-256-GCM</code> using a local 256-bit <code>master.key</code> (<code>0600</code> permissions) inside your machine's data folder. Your local web password is hashed with <code>Argon2id</code>, and zero telemetry or user data is ever sent to any external server other than official Google Drive APIs.
+              </p>
+            </details>
+
+            <details class="faq-item">
+              <summary>How many Google Drive accounts and files can Tessera search?</summary>
+              <p>
+                You can connect as many personal or Workspace Google Drive accounts as you need. Tessera uses a pointer-free in-memory Compressed Sparse Row (CSR) index and multi-core <code>fzf</code> matcher capable of fuzzy-searching 1,000,000+ files in a few milliseconds with virtualized scrolling.
+              </p>
+            </details>
+
+            <details class="faq-item">
+              <summary>Can I run Tessera on a Raspberry Pi, Mac mini, or Linux home server?</summary>
+              <p>
+                Yes. Prebuilt static binaries are published for Linux (x86_64 and ARM64), macOS (Apple Silicon and Intel), and Windows (x64 and ARM64). Running <code>tessera service install</code> registers an automatic background service via <code>systemd</code>, <code>launchd</code>, or Windows Task Scheduler and adds <code>tessera</code> to your <code>PATH</code>.
+              </p>
+            </details>
+
+            <details class="faq-item">
+              <summary>How do I access Tessera from my phone or tablet?</summary>
+              <p>
+                Install Tessera with the <code>-tailscale</code> flag (<code>tessera service install -tailscale</code>). Tessera binds to your Tailscale network interface and rejects requests outside your private Tailnet and localhost, letting you open your unified file tree in any mobile browser without exposing ports to the public internet.
+              </p>
+            </details>
+          </div>
+        </div>
+      </section>
     </main>
 
     <footer class="site-footer">
       <div class="container footer-inner">
-        <div>Tessera · Self-Hosted Multi-Account Google Drive Tree</div>
+        <div class="footer-meta">
+          <div>Tessera v0.2.1 · Open-Source Self-Hosted Multi-Account Google Drive Tree</div>
+          <div>Built in Go &amp; Svelte 5 · Zero cloud servers or telemetry</div>
+        </div>
         <div class="footer-links">
           <a href="https://github.com/guptap504/tessera">GitHub Repository</a>
-          <a href="https://github.com/guptap504/tessera/releases">Releases</a>
+          <a href="https://github.com/guptap504/tessera/releases">Releases &amp; Checksums</a>
           <a href="./privacy.html">Privacy Policy</a>
           <a href="./terms.html">Terms of Use</a>
         </div>
@@ -1001,21 +1398,27 @@
     </footer>
 
     <script>
-      // 1. OS-Aware Primary Download Button
+      // 1. OS-Aware Direct Binary Hint (keeps primary CTA href crawl-consistent)
       ;(function detectOS() {
         const ua = navigator.userAgent.toLowerCase()
-        const btn = document.getElementById('primary-dl')
+        const sub = document.getElementById('os-subnote')
         const base = 'https://github.com/guptap504/tessera/releases/latest/download/'
-        if (!btn) return
+        if (!sub) return
         if (ua.includes('mac')) {
-          btn.href = base + 'tessera-macos-arm64.tar.gz'
-          btn.textContent = '↓ Download for macOS'
+          sub.innerHTML =
+            'Direct archive: <a href="' +
+            base +
+            'tessera-macos-arm64.tar.gz">macOS Apple Silicon (.tar.gz)</a> · <a href="#downloads">All platforms</a>'
         } else if (ua.includes('win')) {
-          btn.href = base + 'tessera-windows-amd64.zip'
-          btn.textContent = '↓ Download for Windows'
+          sub.innerHTML =
+            'Direct archive: <a href="' +
+            base +
+            'tessera-windows-amd64.zip">Windows x64 (.zip)</a> · <a href="#downloads">All platforms</a>'
         } else if (ua.includes('linux') && !ua.includes('android')) {
-          btn.href = base + 'tessera-linux-amd64.tar.gz'
-          btn.textContent = '↓ Download for Linux'
+          sub.innerHTML =
+            'Direct archive: <a href="' +
+            base +
+            'tessera-linux-amd64.tar.gz">Linux x86_64 (.tar.gz)</a> · <a href="#downloads">All platforms</a>'
         }
       })()
 
@@ -1074,9 +1477,9 @@
         }
 
         function renderPills() {
-          let html = `<button class="demo-pill ${activeAcc === '' ? 'active' : ''}" data-acc="">All Accounts (9)</button>`
+          let html = `<button type="button" class="demo-pill ${activeAcc === '' ? 'active' : ''}" data-acc="">All Accounts (9)</button>`
           for (const a of accounts) {
-            html += `<button class="demo-pill ${activeAcc === a.id ? 'active' : ''}" data-acc="${a.id}"><i style="background:${a.color}"></i>${a.email}</button>`
+            html += `<button type="button" class="demo-pill ${activeAcc === a.id ? 'active' : ''}" data-acc="${a.id}"><i style="background:${a.color}"></i>${a.email}</button>`
           }
           pillsEl.innerHTML = html
           pillsEl.querySelectorAll('button').forEach((b) => {
@@ -1130,8 +1533,8 @@
                     <i class="d-dot" style="background:${folderAccs[0].color}"></i>
                     <span>${accLabel}</span>
                   </div>
-                  <div class="d-size mono">—</div>
-                  <button class="d-copy ${copiedId === n.id ? 'copied' : ''}" data-copy="${n.id}">
+                  <div class="d-size mono">-</div>
+                  <button type="button" class="d-copy ${copiedId === n.id ? 'copied' : ''}" data-copy="${n.id}">
                     ${copiedId === n.id ? '✓' : 'Copy'}
                   </button>
                 </div>
@@ -1152,7 +1555,7 @@
                         <span>${a.email}</span>
                       </div>
                       <div class="d-size mono">${k.size}</div>
-                      <button class="d-copy ${copiedId === k.id ? 'copied' : ''}" data-copy="${k.id}">
+                      <button type="button" class="d-copy ${copiedId === k.id ? 'copied' : ''}" data-copy="${k.id}">
                         ${copiedId === k.id ? '✓' : 'Copy'}
                       </button>
                     </div>
@@ -1175,7 +1578,7 @@
                     <span>${a.email}</span>
                   </div>
                   <div class="d-size mono">${n.size}</div>
-                  <button class="d-copy ${copiedId === n.id ? 'copied' : ''}" data-copy="${n.id}">
+                  <button type="button" class="d-copy ${copiedId === n.id ? 'copied' : ''}" data-copy="${n.id}">
                     ${copiedId === n.id ? '✓' : 'Copy'}
                   </button>
                 </div>

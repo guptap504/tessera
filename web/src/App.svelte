@@ -76,6 +76,7 @@
   let pendingUploadFolderId = $state<string | null>(null)
   let fileInputEl = $state<HTMLInputElement | null>(null)
   let searchInputEl = $state<HTMLInputElement | null>(null)
+  let mobileSearchInputEl = $state<HTMLInputElement | null>(null)
   let fileTreeRef = $state<ReturnType<typeof FileTree> | null>(null)
 
   let syncingRequestBusy = $state(false)
@@ -205,16 +206,34 @@
     }
 
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        dragDepth = 0
+        if (!authenticated) return
+        if (activeSettingsTab !== null) {
+          e.preventDefault()
+          closeSettings()
+          return
+        }
+        if (previewFile) {
+          e.preventDefault()
+          closePreview()
+          return
+        }
+      }
       if (
         e.key === '/' &&
         authenticated &&
         !previewFile &&
         activeSettingsTab === null &&
         document.activeElement?.tagName !== 'INPUT' &&
-        document.activeElement?.tagName !== 'TEXTAREA'
+        document.activeElement?.tagName !== 'TEXTAREA' &&
+        document.activeElement?.tagName !== 'SELECT'
       ) {
         e.preventDefault()
-        searchInputEl?.focus()
+        const target = window.matchMedia('(max-width: 820px)').matches
+          ? mobileSearchInputEl
+          : searchInputEl
+        target?.focus()
       }
     }
 
@@ -356,10 +375,10 @@
       setCSRFToken(res.csrfToken)
       username = res.username
       hasOwner = true
-      authenticated = true
       authPass = ''
       await refreshWorkspace()
       await resolvePreviewTarget(previewFileId)
+      authenticated = true
     } catch (err: any) {
       authErr = err.message
     } finally {
@@ -375,6 +394,34 @@
     }
     authenticated = false
     setCSRFToken('')
+    accounts = []
+    pool = {
+      accountCount: 0,
+      totalBytes: 0,
+      usedBytes: 0,
+      availableBytes: 0,
+      managedFiles: 0,
+      managedBytes: 0,
+      hasUnlimited: false,
+      syncingCount: 0,
+      anySyncing: false,
+    }
+    expandedIds = new Set()
+    totalFolderCount = 0
+    uploadTargetAccountId = ''
+    pendingUploadFolderId = null
+    previewFile = null
+    previewFileId = ''
+    activeSettingsTab = null
+    pushedPreviewHistory = false
+    pushedSettingsHistory = false
+    uploadJobs = []
+    dragDepth = 0
+    navSection = 'files'
+    currentFolderId = ''
+    selectedAccountId = ''
+    searchQuery = ''
+    window.history.replaceState(null, '', '/files')
   }
 
   async function loadAccounts() {
@@ -386,6 +433,12 @@
     accounts = res.accounts
     pool = res.pool
     routingPolicy = res.routingPolicy
+    if (uploadTargetAccountId && !res.accounts.some((a) => a.id === uploadTargetAccountId)) {
+      uploadTargetAccountId = ''
+    }
+    if (selectedAccountId && !res.accounts.some((a) => a.id === selectedAccountId)) {
+      navigate({ accountId: '' }, { replace: true })
+    }
   }
 
   async function refreshWorkspace() {
@@ -506,8 +559,18 @@
   ondragleave={(e) => {
     if (authenticated) {
       e.preventDefault()
-      dragDepth = Math.max(0, dragDepth - 1)
+      if (e.relatedTarget === null) {
+        dragDepth = 0
+      } else {
+        dragDepth = Math.max(0, dragDepth - 1)
+      }
     }
+  }}
+  ondragend={() => {
+    dragDepth = 0
+  }}
+  onblur={() => {
+    dragDepth = 0
   }}
   ondrop={(e) => {
     if (!authenticated) return
@@ -595,6 +658,7 @@
             bind:this={searchInputEl}
             class="search-in"
             type="search"
+            aria-label="Search files and folders"
             placeholder="Fuzzy search files, folders, @email… (press /)"
             value={searchQuery}
             oninput={(e) => handleSearchInput((e.currentTarget as HTMLInputElement).value)}
@@ -654,8 +718,10 @@
       <!-- Mobile full-width search bar -->
       <div class="mobile-search">
         <input
+          bind:this={mobileSearchInputEl}
           class="search-in"
           type="search"
+          aria-label="Search files and folders"
           placeholder="Fuzzy search files or folders…"
           value={searchQuery}
           oninput={(e) => handleSearchInput((e.currentTarget as HTMLInputElement).value)}
@@ -799,37 +865,36 @@
         <button class="footer-btn" onclick={logout}>Sign Out</button>
       </div>
     </footer>
+    {#if previewFile}
+      <PreviewModal
+        file={previewFile}
+        onClose={closePreview}
+        onNotifyCopied={() => showToast('ok', 'Google Drive link copied!')}
+      />
+    {/if}
+
+    {#if activeSettingsTab !== null}
+      <SettingsModal
+        initialTab={activeSettingsTab}
+        {accounts}
+        {routingPolicy}
+        {tailscale}
+        onTabChange={(tab) => navigate({ settingsTab: tab }, { replace: true })}
+        onClose={closeSettings}
+        onRefreshAll={refreshWorkspace}
+      />
+    {/if}
+
+    <UploadDrawer
+      jobs={uploadJobs}
+      collapsed={dockCollapsed}
+      onToggleCollapse={() => (dockCollapsed = !dockCollapsed)}
+      onClearCompleted={() => {
+        uploadJobs = uploadJobs.filter((j) => j.status === 'uploading' || j.status === 'queued')
+      }}
+    />
   </div>
 {/if}
-
-{#if previewFile}
-  <PreviewModal
-    file={previewFile}
-    onClose={closePreview}
-    onNotifyCopied={() => showToast('ok', 'Google Drive link copied!')}
-  />
-{/if}
-
-{#if activeSettingsTab !== null}
-  <SettingsModal
-    initialTab={activeSettingsTab}
-    {accounts}
-    {routingPolicy}
-    {tailscale}
-    onTabChange={(tab) => navigate({ settingsTab: tab }, { replace: true })}
-    onClose={closeSettings}
-    onRefreshAll={refreshWorkspace}
-  />
-{/if}
-
-<UploadDrawer
-  jobs={uploadJobs}
-  collapsed={dockCollapsed}
-  onToggleCollapse={() => (dockCollapsed = !dockCollapsed)}
-  onClearCompleted={() => {
-    uploadJobs = uploadJobs.filter((j) => j.status === 'uploading' || j.status === 'queued')
-  }}
-/>
 
 <style>
   .center-screen {

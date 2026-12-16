@@ -1,7 +1,7 @@
 <script lang="ts">
-  import { onMount } from 'svelte'
+  import { onMount, untrack } from 'svelte'
   import { apiRequest, canPreviewInline, driveUrlForFile, driveUrlForFolder, formatBytes } from '../api'
-  import { isPlainLeftClick } from '../router'
+  import { buildURL, isPlainLeftClick } from '../router'
   import type {
     DriveAccount,
     FileItem,
@@ -93,8 +93,23 @@
     return () => mq.removeEventListener('change', onMq)
   })
 
+  // Non-reactive bookkeeping for in-flight request ownership and level query signatures
+  const activeReqTokens = new Map<string, symbol>()
+  const attemptedContext = new Map<string, string>()
+  let lastFilterSig = ''
+
   function levelKeyFor(parentId: string, section: 'files' | 'trash'): string {
     return section === 'trash' ? '__trash__' : parentId
+  }
+
+  function levelContextSig(
+    section: 'files' | 'trash',
+    accId: string,
+    sBy: SortField,
+    sAsc: boolean,
+    ver: number
+  ): string {
+    return `${section}|${accId}|${sBy}|${sAsc}|${ver}`
   }
 
   async function fetchLevel(
@@ -105,10 +120,21 @@
     sAsc: boolean,
     offset = 0,
     append = false,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    contextSig?: string
   ) {
     const key = levelKeyFor(parentId, section)
-    loadingLevels = { ...loadingLevels, [key]: true }
+    const reqToken = Symbol()
+    activeReqTokens.set(key, reqToken)
+    if (contextSig) {
+      attemptedContext.set(key, contextSig)
+    }
+
+    untrack(() => {
+      loadingLevels = { ...loadingLevels, [key]: true }
+    })
+
+    let succeeded = false
     try {
       const params = new URLSearchParams()
       if (section === 'trash') {
@@ -123,33 +149,44 @@
       params.set('limit', '200')
 
       const res = await apiRequest<TreeLevelResponse>(`/api/tree?${params.toString()}`, { signal })
-      if (signal?.aborted) return
+      if (signal?.aborted || activeReqTokens.get(key) !== reqToken) return
 
-      if (append && levels[key]) {
-        const prev = levels[key]
-        levels = {
-          ...levels,
-          [key]: {
-            ...res,
-            folders: prev.folders,
-            files: [...prev.files, ...res.files],
-          },
+      untrack(() => {
+        if (append && levels[key]) {
+          const prev = levels[key]
+          levels = {
+            ...levels,
+            [key]: {
+              ...res,
+              folders: prev.folders,
+              files: [...prev.files, ...res.files],
+            },
+          }
+        } else {
+          levels = { ...levels, [key]: res }
         }
-      } else {
-        levels = { ...levels, [key]: res }
-      }
+      })
+      succeeded = true
       onTotalsChange?.({
         activeFiles: res.totalActiveFiles,
         folderCount: res.totalFolderCount,
       })
     } catch (err: any) {
-      if (err?.name === 'AbortError') return
+      if (err?.name === 'AbortError' || signal?.aborted) return
       actionErr = err.message || 'Failed to load files'
     } finally {
+      if (activeReqTokens.get(key) === reqToken) {
+        activeReqTokens.delete(key)
+        if (!succeeded && signal?.aborted) {
+          attemptedContext.delete(key)
+        }
+        untrack(() => {
+          const next = { ...loadingLevels }
+          delete next[key]
+          loadingLevels = next
+        })
+      }
       if (!signal?.aborted) {
-        const next = { ...loadingLevels }
-        delete next[key]
-        loadingLevels = next
         initialTreeLoading = false
       }
     }
@@ -157,29 +194,56 @@
 
   // Reload active tree levels when filters/sort/refreshVersion change (while not searching)
   $effect(() => {
-    const q = trimmedQuery
+    const searching = isSearching
     const section = viewSection
     const accId = selectedAccountId
     const rootId = rootFolderId
     const sBy = sortBy
     const sAsc = sortAsc
-    const _ver = refreshVersion
+    const ver = refreshVersion
 
-    if (q.length > 0) return
+    if (searching) return
 
     const ctrl = new AbortController()
     const startParent = section === 'files' ? rootId : ''
-    void fetchLevel(startParent, section, accId, sBy, sAsc, 0, false, ctrl.signal)
+    const startKey = levelKeyFor(startParent, section)
+    const contextSig = levelContextSig(section, accId, sBy, sAsc, ver)
+    const filterSig = `${accId}|${sBy}|${sAsc}|${ver}`
 
-    if (section === 'files' && expandedIds.size > 0) {
-      let refreshed = 0
-      for (const fid of expandedIds) {
-        if (fid === startParent) continue
-        if (refreshed >= 25) break
-        refreshed++
-        void fetchLevel(fid, 'files', accId, sBy, sAsc, 0, false, ctrl.signal)
+    untrack(() => {
+      // Prune stale collapsed folder caches when account filter, sort, or refreshVersion changes
+      if (lastFilterSig && lastFilterSig !== filterSig) {
+        const keep = new Set<string>([startKey])
+        if (section === 'files') {
+          for (const fid of expandedIds) keep.add(fid)
+        }
+        const nextLevels: Record<string, TreeLevelResponse> = {}
+        let pruned = false
+        for (const [k, v] of Object.entries(levels)) {
+          if (keep.has(k)) {
+            nextLevels[k] = v
+          } else {
+            pruned = true
+          }
+        }
+        if (pruned) {
+          levels = nextLevels
+        }
       }
-    }
+      lastFilterSig = filterSig
+
+      void fetchLevel(startParent, section, accId, sBy, sAsc, 0, false, ctrl.signal, contextSig)
+
+      if (section === 'files' && expandedIds.size > 0) {
+        let refreshed = 0
+        for (const fid of expandedIds) {
+          if (fid === startParent) continue
+          if (refreshed >= 25) break
+          refreshed++
+          void fetchLevel(fid, 'files', accId, sBy, sAsc, 0, false, ctrl.signal, contextSig)
+        }
+      }
+    })
 
     return () => ctrl.abort()
   })
@@ -187,14 +251,63 @@
   // Lazily fetch newly expanded folders on demand
   $effect(() => {
     if (isSearching || viewSection !== 'files') return
+    const expanded = expandedIds
+    const accId = selectedAccountId
+    const rootId = rootFolderId
+    const sBy = sortBy
+    const sAsc = sortAsc
+    const ver = refreshVersion
+    const contextSig = levelContextSig('files', accId, sBy, sAsc, ver)
+
+    // Subscribe to expandedIds membership changes without subscribing to levels/loadingLevels
+    const expandedList = Array.from(expanded)
+
+    untrack(() => {
+      for (const key of Array.from(attemptedContext.keys())) {
+        if (key !== '' && key !== '__trash__' && key !== rootId && !expanded.has(key) && !levels[key]) {
+          attemptedContext.delete(key)
+        }
+      }
+
+      for (const fid of expandedList) {
+        if (fid === rootId) continue
+        if (attemptedContext.get(fid) !== contextSig && !loadingLevels[fid]) {
+          void fetchLevel(fid, 'files', accId, sBy, sAsc, 0, false, undefined, contextSig)
+        }
+      }
+    })
+  })
+
+  // Reset scroll position when switching section, focused folder, or account filter
+  let lastScopeKey = ''
+  $effect(() => {
+    const scopeKey = `${viewSection}|${rootFolderId}|${selectedAccountId}`
+    if (lastScopeKey && lastScopeKey !== scopeKey) {
+      untrack(() => {
+        scrollTop = 0
+        if (treeBodyEl) treeBodyEl.scrollTop = 0
+      })
+    }
+    lastScopeKey = scopeKey
+  })
+
+  // Ensure breadcrumbs are populated when opening a bookmarked scoped search URL (/folders/<id>?q=...) directly
+  $effect(() => {
+    if (!isSearching || viewSection !== 'files' || !rootFolderId) return
+    const rootId = rootFolderId
     const accId = selectedAccountId
     const sBy = sortBy
     const sAsc = sortAsc
-    for (const fid of expandedIds) {
-      if (!levels[fid] && !loadingLevels[fid]) {
-        void fetchLevel(fid, 'files', accId, sBy, sAsc, 0, false)
+    const ver = refreshVersion
+    const contextSig = levelContextSig('files', accId, sBy, sAsc, ver)
+
+    const ctrl = new AbortController()
+    untrack(() => {
+      if (!levels[rootId] && !loadingLevels[rootId] && attemptedContext.get(rootId) !== contextSig) {
+        void fetchLevel(rootId, 'files', accId, sBy, sAsc, 0, false, ctrl.signal, contextSig)
       }
-    }
+    })
+    return () => ctrl.abort()
   })
 
   // Debounced, abortable multi-core fzf search
@@ -233,6 +346,7 @@
         if (ctrl.signal.aborted) return
         searchRes = res
         activeHitIdx = 0
+        scrollTop = 0
         if (treeBodyEl) treeBodyEl.scrollTop = 0
       } catch (err: any) {
         if (err?.name === 'AbortError') return
@@ -538,8 +652,9 @@
       return { rows: [] as TreeRow[], topPad: 0, bottomPad: 0 }
     }
     const rh = rowHeight
-    const startIdx = Math.max(0, Math.floor(scrollTop / rh) - OVERSCAN_ROWS)
     const visibleCount = Math.ceil(Math.max(viewportHeight, 400) / rh) + OVERSCAN_ROWS * 2
+    const maxStart = Math.max(0, total - visibleCount)
+    const startIdx = Math.min(maxStart, Math.max(0, Math.floor(scrollTop / rh) - OVERSCAN_ROWS))
     const endIdx = Math.min(total, startIdx + visibleCount)
     return {
       rows: viewModel.rows.slice(startIdx, endIdx),
@@ -589,9 +704,24 @@
     const rowBottom = rowTop + rh
     if (rowTop < treeBodyEl.scrollTop) {
       treeBodyEl.scrollTop = rowTop
+      scrollTop = rowTop
     } else if (rowBottom > treeBodyEl.scrollTop + viewportHeight) {
-      treeBodyEl.scrollTop = rowBottom - viewportHeight
+      const next = Math.max(0, rowBottom - viewportHeight)
+      treeBodyEl.scrollTop = next
+      scrollTop = next
     }
+  }
+
+  function previewHrefForFile(fileId: string): string {
+    return buildURL({
+      section: viewSection,
+      folderId: viewSection === 'files' ? rootFolderId : '',
+      accountId: selectedAccountId,
+      kind: '',
+      q: searchQuery,
+      previewId: fileId,
+      settingsTab: null,
+    })
   }
 
   async function submitNewFolder(e: Event) {
@@ -888,14 +1018,13 @@
                   <i class="acc-dot" style="background: {folderAccs[0].color};"></i>
                   <span class="acc-text">{folderAccs[0].email}</span>
                 {:else if folderAccs.length > 1}
-                  <span class="multi-acc">
-                    {#each folderAccs as acc, idx (acc.id)}
-                      <span class="multi-acc-item">
-                        <i class="acc-dot" style="background: {acc.color};"></i>
-                        <span>{acc.email}{idx < folderAccs.length - 1 ? ',' : ''}</span>
-                      </span>
+                  <span class="multi-acc-dots">
+                    {#each folderAccs as acc (acc.id)}
+                      <i class="acc-dot" style="background: {acc.color};"></i>
                     {/each}
                   </span>
+                  <span class="acc-text">{folderAccs[0].email}</span>
+                  <span class="acc-more-badge">+{folderAccs.length - 1}</span>
                 {:else}
                   <span class="muted">—</span>
                 {/if}
@@ -950,7 +1079,7 @@
             >
               <a
                 class="row-main file-main"
-                href={inlineOk ? `?preview=${encodeURIComponent(f.id)}` : driveLink}
+                href={inlineOk ? previewHrefForFile(f.id) : driveLink}
                 target={inlineOk ? undefined : '_blank'}
                 rel={inlineOk ? undefined : 'noopener noreferrer'}
                 onclick={(e) => {
@@ -1425,23 +1554,25 @@
     display: inline-block;
   }
 
-  .multi-acc {
+  .multi-acc-dots {
     display: inline-flex;
     align-items: center;
-    gap: 6px;
-    overflow: hidden;
-    white-space: nowrap;
-    min-width: 0;
+    gap: 3px;
+    flex-shrink: 0;
   }
 
-  .multi-acc-item {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    min-width: 0;
+  .acc-more-badge {
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--ink-muted);
+    background: rgba(242, 237, 226, 0.07);
+    padding: 0 5px;
+    border-radius: 999px;
+    flex-shrink: 0;
   }
 
   .acc-text {
+    min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
