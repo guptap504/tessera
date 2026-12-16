@@ -35,9 +35,17 @@
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link
-      href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,500;12..96,600;12..96,700&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"
+      href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,500;12..96,600;12..96,700&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=optional"
       rel="stylesheet"
+      media="print"
+      onload="this.media='all'"
     />
+    <noscript>
+      <link
+        href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,500;12..96,600;12..96,700&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=optional"
+        rel="stylesheet"
+      />
+    </noscript>
 
     <script type="application/ld+json">
       {
@@ -132,15 +140,15 @@
         --line-strong: rgba(244, 240, 230, 0.2);
 
         --text: #f4f0e6;
-        --text-soft: #b3aea2;
-        --text-dim: #79756b;
+        --text-soft: #b8b3a7;
+        --text-dim: #9d988d;
 
         --terra: #e06d53;
         --teal: #3caea3;
         --ochre: #e6af2e;
         --sage: #84a98c;
 
-        --font-display: 'Bricolage Grotesque', Georgia, serif;
+        --font-display: 'Bricolage Grotesque', -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif;
         --font-sans: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif;
         --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
       }
@@ -958,7 +966,12 @@
     <header class="site-nav">
       <div class="container nav-inner">
         <a href="./" class="brand">
-          <img src="./favicon.png" alt="Tessera logo" width="34" height="34" />
+          <img
+            src="data:image/webp;base64,UklGRqoBAABXRUJQVlA4IJ4BAABQCwCdASpEAEQAPjEUhkMiIQs3MBABglAGmp9ryv8gOdM1N7o4anyZ+8DQAeYD9XPQ7/zP+A6oDrQPQA/YDrSQTN7J0L6RdR5sguzjhpnHnqjlU/nZvna23l1pFKOMyXEexAAA/v5X/k7KqdtJLI2XoENFD/J5/5pdnRn+Fe64fEKwk7f8jF5Zb4KkqpaoSH9wciO/HKteKcFU/2Wto1MO9jY+nL+NY1vWuv+BfsL1wWknGv0xp5zy1vQvaULU85KFUHp7BxFGkDNr/5Qqhzi/hmco90Oc9P/LAjpUZ8uAjHNZpdvJn/vPJR/RaA5IIDGsbWz07KM0z8m2Nr+3dBDgms8q9LoP0pToo58vxjnVv4zjBCXY/5zqoaAiXfRxbD+linqEn3pU5M5fr7iaes6sF7wVdhhgHSMd2gwYx/q02uhz1a3fCQ6fPEzpCvgPKhLtnAuSI9tuOSaUryxPh/k5MrvOiWwASselligus5RqsfvlR9PAgvUcKqODTh4Ra7NKNWRVkRh0f5s4AZqQo5IwK4Lg2dJiOM9HTELAAAA="
+            alt="Tessera logo"
+            width="34"
+            height="34"
+          />
           <span class="brand-name">Tessera</span>
         </a>
         <nav class="nav-links" aria-label="Primary">
@@ -1031,7 +1044,7 @@
           </div>
 
           <!-- Live Interactive File Tree Preview -->
-          <div class="demo-window" aria-label="Interactive Tessera file tree preview">
+          <div class="demo-window" role="region" aria-label="Interactive Tessera file tree preview">
             <div class="win-chrome">
               <div class="win-dots"><span></span><span></span><span></span></div>
               <span class="mono">Interactive Preview: Click folders or filter</span>
@@ -1062,7 +1075,7 @@
             <div class="demo-list" id="demo-tree">
               <div class="demo-row">
                 <div class="d-name">
-                  <span class="mono" style="width:12px;color:#79756b">▾</span>
+                  <span class="mono" style="width:12px;color:#9d988d">▾</span>
                   <span style="color:#e2b354">📁</span>
                   <span class="txt d-folder">Property &amp; Tax Records</span>
                   <span class="d-count mono">3</span>
@@ -1412,19 +1425,19 @@
         if (!sub) return
         if (ua.includes('mac')) {
           sub.innerHTML =
-            'Direct archive: <a href="' +
+            'Direct: <a href="' +
             base +
-            'tessera-macos-arm64.tar.gz">macOS Apple Silicon (.tar.gz)</a> · <a href="#downloads">All platforms</a>'
+            'tessera-macos-arm64.tar.gz">macOS (.tar.gz)</a> · <a href="#downloads">All platforms</a>'
         } else if (ua.includes('win')) {
           sub.innerHTML =
-            'Direct archive: <a href="' +
+            'Direct: <a href="' +
             base +
-            'tessera-windows-amd64.zip">Windows x64 (.zip)</a> · <a href="#downloads">All platforms</a>'
+            'tessera-windows-amd64.zip">Windows (.zip)</a> · <a href="#downloads">All platforms</a>'
         } else if (ua.includes('linux') && !ua.includes('android')) {
           sub.innerHTML =
-            'Direct archive: <a href="' +
+            'Direct: <a href="' +
             base +
-            'tessera-linux-amd64.tar.gz">Linux x86_64 (.tar.gz)</a> · <a href="#downloads">All platforms</a>'
+            'tessera-linux-amd64.tar.gz">Linux (.tar.gz)</a> · <a href="#downloads">All platforms</a>'
         }
       })()
 
@@ -1530,7 +1543,7 @@
               rows.push(`
                 <div class="demo-row" data-folder="${n.id}">
                   <div class="d-name">
-                    <span class="mono" style="width:12px;color:#79756b">${isOpen ? '▾' : '▸'}</span>
+                    <span class="mono" style="width:12px;color:#9d988d">${isOpen ? '▾' : '▸'}</span>
                     <span style="color:#e2b354">📁</span>
                     <span class="txt d-folder">${n.name}</span>
                     <span class="d-count mono">${kids.length}</span>
@@ -1595,7 +1608,7 @@
           treeEl.innerHTML =
             rows.length > 0
               ? rows.join('')
-              : `<div style="padding:40px 16px;text-align:center;color:#79756b;font-size:13px">No matching files in preview</div>`
+              : `<div style="padding:40px 16px;text-align:center;color:#9d988d;font-size:13px">No matching files in preview</div>`
 
           treeEl.querySelectorAll('[data-folder]').forEach((el) => {
             el.onclick = (e) => {
