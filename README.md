@@ -1,6 +1,6 @@
 # <img src="./logo-120x120.png" alt="Tessera" width="32" align="top" /> Tessera
 
-**Website & Downloads:** [https://guptap504.github.io/tessera/](https://guptap504.github.io/tessera/)
+**Website & Downloads:** [https://prashgu.pt/tessera/](https://prashgu.pt/tessera/)
 
 **Tessera** is a single-binary, responsive **multi-account Google Drive viewer and uploader** built with **Go + Svelte 5** (`//go:embed`). It combines multiple Google Drive accounts into one compact, searchable file tree—clearly showing which email account owns every file and folder—with native **Tailscale** remote access for phones, tablets, and desktops.
 

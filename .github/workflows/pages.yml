@@ -42,7 +42,7 @@ jobs:
           RAW_BASE="${CUSTOM_SITE_URL:-$PAGES_BASE_URL}"
           BASE="${RAW_BASE%/}"
           if [ -n "$BASE" ]; then
-            sed -i "s|https://guptap504.github.io/tessera|$BASE|g" \
+            sed -i "s|https://prashgu.pt/tessera|$BASE|g" \
               /tmp/site-dist/index.html \
               /tmp/site-dist/privacy.html \
               /tmp/site-dist/terms.html \
