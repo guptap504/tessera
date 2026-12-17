@@ -16,6 +16,9 @@
     routingPolicy,
     tailscale,
     isAdmin = true,
+    username = '',
+    appVersion = '',
+    onLogout,
     onTabChange,
     onClose,
     onRefreshAll,
@@ -25,6 +28,9 @@
     routingPolicy: RoutingPolicy
     tailscale: MeshStatus
     isAdmin?: boolean
+    username?: string
+    appVersion?: string
+    onLogout?: () => void
     onTabChange?: (tab: 'drives' | 'routing' | 'sync' | 'oauth' | 'tailscale') => void
     onClose: () => void
     onRefreshAll: () => Promise<void>
@@ -535,25 +541,36 @@
 <!-- svelte-ignore a11y_no_static_element_interactions -->
 <div class="modal-backdrop" onclick={onClose}>
   <div class="modal-card" onclick={(e) => e.stopPropagation()}>
-    <header class="settings-header">
-      <h2>Settings & Accounts</h2>
-      <button class="btn btn-sm btn-ghost" onclick={onClose} aria-label="Close">✕</button>
-    </header>
+    <div class="settings-sticky-top">
+      <header class="settings-header">
+        <div class="header-titles">
+          <h2>Settings & Accounts</h2>
+          {#if username || appVersion}
+            <p class="header-sub">
+              {#if username}<span>{username}</span>{/if}
+              {#if username && appVersion}<span> · </span>{/if}
+              {#if appVersion}<span class="mono">{appVersion}</span>{/if}
+            </p>
+          {/if}
+        </div>
+        <button class="btn btn-sm btn-ghost btn-icon" onclick={onClose} aria-label="Close">✕</button>
+      </header>
 
-    <nav class="tab-bar">
-      <button class:active={activeTab === 'drives'} onclick={() => selectTab('drives')}>
-        Accounts ({accounts.length})
-      </button>
-      <button class:active={activeTab === 'routing'} onclick={() => selectTab('routing')}>
-        Upload Settings
-      </button>
-      <button class:active={activeTab === 'sync'} onclick={() => selectTab('sync')}>
-        {isAdmin ? 'Sync & Updates' : 'Auto-Sync'}
-        {#if isAdmin && updateStatus.updateAvailable}
-          <span class="upd-dot" title="Update available"></span>
-        {/if}
-      </button>
-    </nav>
+      <nav class="tab-bar">
+        <button class:active={activeTab === 'drives'} onclick={() => selectTab('drives')}>
+          Accounts ({accounts.length})
+        </button>
+        <button class:active={activeTab === 'routing'} onclick={() => selectTab('routing')}>
+          Upload Settings
+        </button>
+        <button class:active={activeTab === 'sync'} onclick={() => selectTab('sync')}>
+          {isAdmin ? 'Sync & Updates' : 'Auto-Sync'}
+          {#if isAdmin && updateStatus.updateAvailable}
+            <span class="upd-dot" title="Update available"></span>
+          {/if}
+        </button>
+      </nav>
+    </div>
 
     <div class="settings-body">
       {#if notice}
@@ -681,6 +698,16 @@
             {/each}
           {/if}
         </div>
+
+        {#if onLogout}
+          <div class="session-footer-card">
+            <div class="session-meta">
+              <strong>Vault Session</strong>
+              <span class="session-email">{username || 'Signed in'}</span>
+            </div>
+            <button type="button" class="btn btn-sm" onclick={onLogout}>Sign Out</button>
+          </div>
+        {/if}
 
       {:else if activeTab === 'sync'}
         <!-- Automatic Google Drive Sync Card -->
@@ -966,16 +993,42 @@
 </div>
 
 <style>
+  .settings-sticky-top {
+    position: sticky;
+    top: 0;
+    z-index: 6;
+    background: var(--bg-surface);
+  }
+
   .settings-header {
-    padding: 18px 20px 12px;
+    padding: 16px 20px 10px;
     display: flex;
     justify-content: space-between;
-    align-items: center;
+    align-items: flex-start;
+    gap: 12px;
+  }
+
+  .header-titles {
+    min-width: 0;
+    flex: 1;
+  }
+
+  .header-titles h2 {
+    font-size: 20px;
+  }
+
+  .header-sub {
+    margin: 2px 0 0;
+    font-size: 12.5px;
+    color: var(--ink-muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   .tab-bar {
     display: flex;
-    gap: 6px;
+    gap: 4px;
     padding: 0 20px;
     border-bottom: 1px solid var(--border-subtle);
     overflow-x: auto;
@@ -989,9 +1042,9 @@
     background: none;
     border: 0;
     border-bottom: 2px solid transparent;
-    padding: 10px 12px;
+    padding: 9px 11px;
     font-weight: 600;
-    font-size: 14px;
+    font-size: 13.5px;
     color: var(--ink-secondary);
     cursor: pointer;
     white-space: nowrap;
@@ -1087,8 +1140,10 @@
   }
 
   .freq-select {
-    max-width: 240px;
+    width: auto;
+    max-width: 100%;
     min-height: 38px;
+    padding-right: 28px;
   }
 
   .pref-meta {
@@ -1281,17 +1336,20 @@
     display: flex;
     align-items: center;
     gap: 11px;
+    flex: 1 1 200px;
     min-width: 0;
+    max-width: 100%;
   }
 
   .big-swatch {
-    width: 14px;
-    height: 36px;
+    width: 12px;
+    height: 34px;
     border-radius: 4px;
     flex-shrink: 0;
   }
 
   .acc-texts {
+    flex: 1;
     min-width: 0;
   }
 
@@ -1300,6 +1358,12 @@
     align-items: center;
     gap: 8px;
     flex-wrap: wrap;
+    min-width: 0;
+  }
+
+  .acc-title-row strong {
+    min-width: 0;
+    overflow-wrap: anywhere;
   }
 
   .sync-pill {
@@ -1368,6 +1432,9 @@
   .usage-label {
     display: flex;
     justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
     font-size: 12.5px;
     color: var(--ink-secondary);
   }
@@ -1466,6 +1533,69 @@
   }
   .prio-name {
     flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .session-footer-card {
+    margin-top: 4px;
+    padding: 12px 14px;
+    border-radius: var(--radius-md);
+    background: #121513;
+    border: 1px solid var(--border-subtle);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+
+  .session-meta {
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .session-meta strong {
+    font-size: 13.5px;
+  }
+
+  .session-email {
+    font-size: 12.5px;
+    color: var(--ink-secondary);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  @media (max-width: 640px) {
+    .settings-header {
+      padding: 14px 16px 8px;
+    }
+    .header-titles h2 {
+      font-size: 18px;
+    }
+    .tab-bar {
+      padding: 0 12px;
+      gap: 2px;
+    }
+    .tab-bar button {
+      padding: 9px 9px;
+      font-size: 13px;
+    }
+    .settings-body {
+      padding: 14px 16px 20px;
+      gap: 14px;
+    }
+    .top-add-row .btn {
+      width: 100%;
+    }
+    .acc-card,
+    .pref-card {
+      padding: 12px;
+    }
   }
   .prio-btns {
     display: flex;

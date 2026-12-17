@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from 'svelte'
+  import { onMount, untrack } from 'svelte'
   import { apiRequest, formatBytes, setCSRFToken, uploadFileWithProgress } from './lib/api'
   import {
     buildURL,
@@ -62,6 +62,10 @@
   let expandedIds = $state<Set<string>>(new Set())
   let treeRefreshVersion = $state(0)
   let totalFolderCount = $state(0)
+  let treeReportedActiveFiles = $state(-1)
+  let lastAccountSyncSig = ''
+  let lastReconcilePair = ''
+  let componentMounted = true
 
   // Workspace data
   let accounts = $state<DriveAccount[]>([])
@@ -97,54 +101,49 @@
   let legacyScopeAccounts = $derived(accounts.filter((a) => a.scopeMode === 'drive_file'))
   let syncingAccounts = $derived(accounts.filter((a) => Boolean(a.syncing)))
   let anyAccountSyncing = $derived(syncingAccounts.length > 0 || Boolean(pool.anySyncing))
+  let poolUsagePct = $derived.by(() => {
+    if (pool.hasUnlimited || pool.totalBytes <= 0) return 0
+    return Math.min(100, Math.max(0, Math.round((pool.usedBytes / pool.totalBytes) * 100)))
+  })
 
-  function showToast(kind: 'ok' | 'err', text: string) {
-    toast = { kind, text }
-    setTimeout(() => {
-      if (toast?.text === text) toast = null
-    }, 3600)
-  }
-
-  function snapshotRoute(): RouteState {
-    return {
-      section: navSection,
-      folderId: currentFolderId,
-      accountId: selectedAccountId,
-      kind: '',
-      q: searchQuery,
-      previewId: previewFileId,
-      settingsTab: activeSettingsTab,
-    }
-  }
-
+  // Guarantee FileTree never stays stale if background Drive sync finished between initial mount and account poll
   $effect(() => {
-    if (!authenticated) {
-      document.title = 'Tessera'
-    } else if (previewFile) {
-      document.title = `${previewFile.name} · Tessera`
-    } else if (navSection === 'trash') {
-      document.title = 'Trash · Tessera'
+    if (!authenticated || anyAccountSyncing || selectedAccountId !== '') return
+    const reported = treeReportedActiveFiles
+    const expected = pool.managedFiles
+    if (reported < 0) return
+    if (expected !== reported) {
+      const pair = `${expected}:${reported}`
+      if (lastReconcilePair !== pair) {
+        lastReconcilePair = pair
+        untrack(() => {
+          treeRefreshVersion += 1
+        })
+      }
     } else {
-      document.title = 'My Drive Files · Tessera'
+      lastReconcilePair = ''
     }
   })
 
-  // Live background Drive sync polling: updates progress stages and refreshes visible tree when complete
+  // Live background Drive sync polling: updates progress stages and refreshes visible tree when complete.
+  // Note: Do NOT gate post-await work on the $effect teardown flag, because Svelte 5 flushes the
+  // anyAccountSyncing -> false teardown microtask BEFORE the `await loadAccounts()` continuation resumes!
   $effect(() => {
     if (!authenticated || !anyAccountSyncing) return
 
-    let active = true
+    let timerActive = true
     let polling = false
 
     const interval = setInterval(async () => {
-      if (!active || polling) return
+      if (!timerActive || polling || !componentMounted) return
       polling = true
       try {
         const prevSyncingIds = new Set(accounts.filter((a) => a.syncing).map((a) => a.id))
         const prevManagedFiles = pool.managedFiles
+        const verBefore = treeRefreshVersion
 
         await loadAccounts()
-        if (!active) return
+        if (!componentMounted || !authenticated) return
 
         const nowSyncingIds = new Set(accounts.filter((a) => a.syncing).map((a) => a.id))
         let finishedAny = false
@@ -159,7 +158,7 @@
           }
         }
 
-        if (finishedAny || pool.managedFiles !== prevManagedFiles) {
+        if ((finishedAny || pool.managedFiles !== prevManagedFiles) && treeRefreshVersion === verBefore) {
           treeRefreshVersion += 1
         }
 
@@ -178,7 +177,7 @@
     }, 1200)
 
     return () => {
-      active = false
+      timerActive = false
       clearInterval(interval)
     }
   })
@@ -250,8 +249,40 @@
     void loadBootstrap()
 
     return () => {
+      componentMounted = false
       window.removeEventListener('popstate', onPopState)
       window.removeEventListener('keydown', onKeyDown)
+    }
+  })
+
+  function showToast(kind: 'ok' | 'err', text: string) {
+    toast = { kind, text }
+    setTimeout(() => {
+      if (toast?.text === text) toast = null
+    }, 3600)
+  }
+
+  function snapshotRoute(): RouteState {
+    return {
+      section: navSection,
+      folderId: currentFolderId,
+      accountId: selectedAccountId,
+      kind: '',
+      q: searchQuery,
+      previewId: previewFileId,
+      settingsTab: activeSettingsTab,
+    }
+  }
+
+  $effect(() => {
+    if (!authenticated) {
+      document.title = 'Tessera'
+    } else if (previewFile) {
+      document.title = `${previewFile.name} · Tessera`
+    } else if (navSection === 'trash') {
+      document.title = 'Trash · Tessera'
+    } else {
+      document.title = 'My Drive Files · Tessera'
     }
   })
 
@@ -498,6 +529,9 @@
     }
     expandedIds = new Set()
     totalFolderCount = 0
+    treeReportedActiveFiles = -1
+    lastAccountSyncSig = ''
+    lastReconcilePair = ''
     uploadTargetAccountId = ''
     pendingUploadFolderId = null
     previewFile = null
@@ -520,9 +554,21 @@
       pool: PoolSummary
       routingPolicy: RoutingPolicy
     }>('/api/accounts')
+
+    const nextSig =
+      `${res.pool.managedFiles}:${res.pool.managedBytes}|` +
+      res.accounts
+        .map((a) => `${a.id}:${Boolean(a.syncing)}:${a.managedFiles}:${a.lastSyncedAt ?? ''}`)
+        .join('|')
+    const shouldBumpTree = lastAccountSyncSig !== '' && lastAccountSyncSig !== nextSig
+    lastAccountSyncSig = nextSig
+
     accounts = res.accounts
     pool = res.pool
     routingPolicy = res.routingPolicy
+    if (shouldBumpTree) {
+      treeRefreshVersion += 1
+    }
     if (uploadTargetAccountId && !res.accounts.some((a) => a.id === uploadTargetAccountId)) {
       uploadTargetAccountId = ''
     }
@@ -532,8 +578,11 @@
   }
 
   async function refreshWorkspace() {
+    const before = treeRefreshVersion
     await loadAccounts()
-    treeRefreshVersion += 1
+    if (treeRefreshVersion === before) {
+      treeRefreshVersion += 1
+    }
   }
 
   async function syncAllDrives() {
@@ -858,6 +907,12 @@
 
         <!-- Search input (inline on desktop, full-width second row on mobile) -->
         <div class="search-box desktop-search">
+          <svg class="search-ico" viewBox="0 0 16 16" aria-hidden="true">
+            <path
+              fill="currentColor"
+              d="M11.74 10.34a5.5 5.5 0 1 0-1.4 1.4l3.38 3.38a1 1 0 0 0 1.41-1.41l-3.39-3.37ZM7 11a4 4 0 1 1 0-8 4 4 0 0 1 0 8Z"
+            />
+          </svg>
           <input
             bind:this={searchInputEl}
             class="search-in"
@@ -889,7 +944,7 @@
 
           {#if accounts.length > 1}
             <select
-              class="route-select"
+              class="route-select desktop-route-select"
               bind:value={uploadTargetAccountId}
               aria-label="Choose which Google account email receives uploads"
             >
@@ -902,31 +957,63 @@
             </select>
           {/if}
 
-          <button class="btn btn-sm btn-primary" onclick={() => triggerUploadPicker(currentFolderId || null)}>
-            + Upload
+          <button class="btn btn-sm btn-primary upload-top-btn" onclick={() => triggerUploadPicker(currentFolderId || null)}>
+            <svg class="act-svg" viewBox="0 0 16 16" aria-hidden="true">
+              <path
+                fill="currentColor"
+                d="M8 2a.75.75 0 0 1 .75.75v4.5h4.5a.75.75 0 0 1 0 1.5h-4.5v4.5a.75.75 0 0 1-1.5 0v-4.5h-4.5a.75.75 0 0 1 0-1.5h4.5v-4.5A.75.75 0 0 1 8 2Z"
+              />
+            </svg>
+            <span>Upload</span>
           </button>
+
           <button
-            class="btn btn-sm"
+            class="btn btn-sm top-icon-pill"
             onclick={syncAllDrives}
             disabled={syncingRequestBusy || anyAccountSyncing || accounts.length === 0}
             title="Refresh file list from Google Drive"
+            aria-label={anyAccountSyncing ? 'Syncing Google Drive' : 'Refresh Google Drive'}
           >
-            {anyAccountSyncing ? 'Syncing…' : '↻ Refresh'}
+            <svg class="act-svg" class:spinning={anyAccountSyncing} viewBox="0 0 16 16" aria-hidden="true">
+              <path
+                fill="currentColor"
+                d="M13.65 2.35a.75.75 0 0 1 .75.75v3.5a.75.75 0 0 1-.75.75h-3.5a.75.75 0 0 1 0-1.5h1.81a5.25 5.25 0 1 0 1.24 4.35.75.75 0 0 1 1.48.24A6.75 6.75 0 1 1 12.9 4.78V3.1a.75.75 0 0 1 .75-.75Z"
+              />
+            </svg>
+            <span class="top-btn-label">{anyAccountSyncing ? 'Syncing…' : 'Refresh'}</span>
           </button>
-          <button class="btn btn-sm" onclick={() => openSettings('drives')}>
-            Settings
+
+          <button
+            class="btn btn-sm top-icon-pill"
+            onclick={() => openSettings('drives')}
+            title="Settings & Accounts"
+            aria-label="Settings & Accounts"
+          >
+            <svg class="act-svg" viewBox="0 0 16 16" aria-hidden="true">
+              <path
+                fill="currentColor"
+                d="M6.86 1.5a1.15 1.15 0 0 1 2.28 0l.18 1.07c.35.11.68.25.99.42l.9-.61a1.15 1.15 0 0 1 1.61.3l.64 1.1a1.15 1.15 0 0 1-.3 1.56l-.86.67c.05.33.05.67 0 1l.86.67a1.15 1.15 0 0 1 .3 1.56l-.64 1.1a1.15 1.15 0 0 1-1.61.3l-.9-.61c-.31.17-.64.31-.99.42l-.18 1.07a1.15 1.15 0 0 1-2.28 0l-.18-1.07a4.96 4.96 0 0 1-.99-.42l-.9.61a1.15 1.15 0 0 1-1.61-.3l-.64-1.1a1.15 1.15 0 0 1 .3-1.56l.86-.67a4.8 4.8 0 0 1 0-1l-.86-.67a1.15 1.15 0 0 1-.3-1.56l.64-1.1a1.15 1.15 0 0 1 1.61-.3l.9.61c.31-.17.64-.31.99-.42l.18-1.07ZM8 10.25a2.25 2.25 0 1 0 0-4.5 2.25 2.25 0 0 0 0 4.5Z"
+              />
+            </svg>
+            <span class="top-btn-label">Settings</span>
           </button>
         </div>
       </div>
 
       <!-- Mobile full-width search bar -->
       <div class="mobile-search">
+        <svg class="search-ico" viewBox="0 0 16 16" aria-hidden="true">
+          <path
+            fill="currentColor"
+            d="M11.74 10.34a5.5 5.5 0 1 0-1.4 1.4l3.38 3.38a1 1 0 0 0 1.41-1.41l-3.39-3.37ZM7 11a4 4 0 1 1 0-8 4 4 0 0 1 0 8Z"
+          />
+        </svg>
         <input
           bind:this={mobileSearchInputEl}
           class="search-in"
           type="search"
           aria-label="Search files and folders"
-          placeholder="Fuzzy search files or folders…"
+          placeholder="Search files, folders, @email…"
           value={searchQuery}
           oninput={(e) => handleSearchInput((e.currentTarget as HTMLInputElement).value)}
           onkeydown={onSearchInputKeyDown}
@@ -944,13 +1031,14 @@
             class:active={selectedAccountId === '' && navSection === 'files'}
             onclick={() => navigate({ section: 'files', accountId: '' })}
           >
-            All Accounts ({pool.managedFiles.toLocaleString()})
+            <span>All ({pool.managedFiles.toLocaleString()})</span>
           </button>
 
           {#each accounts as acc (acc.id)}
             <button
               class="acc-chip"
               class:active={selectedAccountId === acc.id}
+              title={acc.email}
               onclick={() =>
                 navigate({
                   section: 'files',
@@ -958,7 +1046,7 @@
                 })}
             >
               <i style="background: {acc.color};"></i>
-              <span>{acc.email}</span>
+              <span class="chip-email">{acc.email}</span>
               {#if acc.syncing}
                 <span class="chip-spinner" title={acc.syncStage || 'Syncing…'} aria-label="Syncing"></span>
               {/if}
@@ -967,7 +1055,7 @@
 
           {#if navSection === 'files' && expandedIds.size > 0 && !searchQuery.trim()}
             <button class="acc-chip subtle-chip" onclick={collapseAllFolders}>
-              Collapse Folders
+              Collapse All
             </button>
           {/if}
         </div>
@@ -1029,24 +1117,42 @@
       onSelectFile={openPreview}
       onUploadToFolder={(fid) => triggerUploadPicker(fid)}
       onRefresh={refreshWorkspace}
+      onSyncDrives={syncAllDrives}
+      onClearSearch={() => handleSearchInput('')}
       onOpenConnectDrive={() => openSettings('drives')}
       onNotifyCopied={() => showToast('ok', 'Google Drive link copied!')}
       onTotalsChange={(t) => {
         totalFolderCount = t.folderCount
+        treeReportedActiveFiles = t.activeFiles
       }}
     />
 
-    <!-- Clean Human Footer -->
+    <!-- Responsive Single-Line Status & Navigation Footer -->
     <footer class="statusbar">
-      <div class="status-left">
-        <span>
-          {formatBytes(pool.usedBytes)} used of {pool.hasUnlimited ? 'Unlimited' : formatBytes(pool.totalBytes)}
+      <div
+        class="status-left"
+        title="{formatBytes(pool.usedBytes)} used of {pool.hasUnlimited ? 'Unlimited' : formatBytes(pool.totalBytes)} · {pool.managedFiles.toLocaleString()} files"
+      >
+        {#if !pool.hasUnlimited && pool.totalBytes > 0}
+          <span class="quota-pill" aria-hidden="true">
+            <span class="quota-fill" style="width: {poolUsagePct}%;"></span>
+          </span>
+        {/if}
+        <span class="status-storage">
+          <span class="storage-full">
+            {formatBytes(pool.usedBytes)} used of {pool.hasUnlimited ? 'Unlimited' : formatBytes(pool.totalBytes)}
+          </span>
+          <span class="storage-compact">
+            {formatBytes(pool.usedBytes)} / {pool.hasUnlimited ? '∞' : formatBytes(pool.totalBytes)}
+          </span>
         </span>
         <span class="dot-sep">·</span>
-        <span>
+        <span class="status-count">
           {pool.managedFiles.toLocaleString()} {pool.managedFiles === 1 ? 'file' : 'files'}
           {#if totalFolderCount > 0}
-            in {totalFolderCount.toLocaleString()} {totalFolderCount === 1 ? 'folder' : 'folders'}
+            <span class="folder-tally">
+              in {totalFolderCount.toLocaleString()} {totalFolderCount === 1 ? 'folder' : 'folders'}
+            </span>
           {/if}
         </span>
       </div>
@@ -1055,19 +1161,29 @@
         <button
           class="footer-btn"
           onclick={() => openSettings('sync')}
-          title="Configure automatic Google Drive sync"
+          title="Configure automatic Google Drive sync{appVersion ? ` (${appVersion})` : ''}"
         >
-          {isAdmin ? 'Sync & Updates' : 'Auto-Sync'}{isAdmin && appVersion ? ` (${appVersion})` : ''}
+          <span class="footer-lbl-full">
+            {isAdmin ? 'Sync & Updates' : 'Auto-Sync'}{isAdmin && appVersion ? ` (${appVersion})` : ''}
+          </span>
+          <span class="footer-lbl-compact">Sync</span>
         </button>
         <button
           class="footer-btn"
           class:active={navSection === 'trash'}
           onclick={() => navigate({ section: navSection === 'trash' ? 'files' : 'trash' })}
         >
-          {navSection === 'trash' ? '← Back to Files' : 'Trash'}
+          {navSection === 'trash' ? '← Files' : 'Trash'}
         </button>
-        <button class="footer-btn" onclick={logout}>
-          Sign Out{username ? ` (${username})` : ''}
+        <button
+          class="footer-btn"
+          onclick={logout}
+          title={username ? `Sign out (${username})` : 'Sign out'}
+        >
+          <span>Sign Out</span>
+          {#if username}
+            <span class="footer-user">({username})</span>
+          {/if}
         </button>
       </div>
     </footer>
@@ -1086,6 +1202,9 @@
         {routingPolicy}
         {tailscale}
         {isAdmin}
+        {username}
+        {appVersion}
+        onLogout={logout}
         onTabChange={(tab) => navigate({ settingsTab: tab }, { replace: true })}
         onClose={closeSettings}
         onRefreshAll={refreshWorkspace}
@@ -1277,9 +1396,10 @@
     background: #151917;
     border-bottom: 1px solid var(--border-subtle);
     padding: 10px 16px;
+    padding-top: calc(10px + env(safe-area-inset-top, 0px));
     display: flex;
     flex-direction: column;
-    gap: 9px;
+    gap: 8px;
     flex-shrink: 0;
   }
 
@@ -1287,6 +1407,7 @@
     display: flex;
     align-items: center;
     gap: 12px;
+    min-width: 0;
   }
 
   .brand-btn {
@@ -1300,20 +1421,23 @@
     font-family: var(--font-display);
     font-size: 18px;
     flex-shrink: 0;
+    white-space: nowrap;
   }
 
   .brand-mark {
-    width: 12px;
-    height: 12px;
+    width: 11px;
+    height: 11px;
     border-radius: 3px;
     background: var(--accent-terra);
     display: inline-block;
+    flex-shrink: 0;
   }
 
   .search-box {
     position: relative;
     flex: 1;
-    max-width: 460px;
+    max-width: 480px;
+    min-width: 0;
   }
 
   .mobile-search {
@@ -1321,18 +1445,31 @@
     position: relative;
   }
 
+  .search-ico {
+    position: absolute;
+    left: 11px;
+    top: 50%;
+    transform: translateY(-50%);
+    width: 14px;
+    height: 14px;
+    color: var(--ink-muted);
+    pointer-events: none;
+  }
+
   .search-in {
     width: 100%;
-    height: 38px;
-    padding: 0 34px 0 13px;
+    height: 36px;
+    padding: 0 34px 0 33px;
     border-radius: 8px;
     border: 1px solid var(--border-strong);
     background: #0e110f;
-    font-size: 14.5px;
+    font-size: 14px;
     outline: none;
+    transition: border-color 0.14s ease, box-shadow 0.14s ease;
   }
   .search-in:focus {
     border-color: var(--border-focus);
+    box-shadow: 0 0 0 2px rgba(224, 122, 95, 0.18);
   }
 
   .clear-q {
@@ -1353,8 +1490,18 @@
     margin-left: auto;
     display: flex;
     align-items: center;
-    gap: 8px;
+    gap: 7px;
     flex-shrink: 0;
+  }
+
+  .act-svg {
+    width: 14px;
+    height: 14px;
+    flex-shrink: 0;
+  }
+
+  .act-svg.spinning {
+    animation: tessera-spin 0.85s linear infinite;
   }
 
   .route-select {
@@ -1365,16 +1512,17 @@
     background: #101311;
     font-size: 13px;
     color: var(--ink-primary);
-    max-width: 225px;
+    max-width: 210px;
     text-overflow: ellipsis;
   }
 
   .filter-strip {
     display: flex;
     align-items: center;
-    gap: 7px;
+    gap: 6px;
     overflow-x: auto;
-    padding-bottom: 2px;
+    overscroll-behavior-x: contain;
+    padding-bottom: 1px;
     scrollbar-width: none;
   }
   .filter-strip::-webkit-scrollbar {
@@ -1382,20 +1530,21 @@
   }
 
   .acc-chip {
-    height: 32px;
-    padding: 0 12px;
+    height: 30px;
+    padding: 0 11px;
     border-radius: 999px;
     border: 1px solid var(--border-subtle);
     background: #101311;
     color: var(--ink-secondary);
-    font-size: 13px;
+    font-size: 12.5px;
     font-weight: 500;
     display: inline-flex;
     align-items: center;
-    gap: 7px;
+    gap: 6px;
     cursor: pointer;
     white-space: nowrap;
     flex-shrink: 0;
+    max-width: 260px;
   }
   .acc-chip:hover {
     color: var(--ink-primary);
@@ -1416,6 +1565,13 @@
     height: 8px;
     border-radius: 2.5px;
     display: inline-block;
+    flex-shrink: 0;
+  }
+  .chip-email {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    min-width: 0;
   }
 
   .chip-spinner {
@@ -1491,9 +1647,9 @@
   }
 
   .statusbar {
-    min-height: 36px;
-    padding: 6px 16px;
-    padding-bottom: calc(6px + env(safe-area-inset-bottom, 0px));
+    min-height: 38px;
+    padding: 5px 16px;
+    padding-bottom: calc(5px + env(safe-area-inset-bottom, 0px));
     background: #141816;
     border-top: 1px solid var(--border-subtle);
     font-size: 12.5px;
@@ -1503,33 +1659,88 @@
     justify-content: space-between;
     gap: 10px;
     flex-shrink: 0;
+    min-width: 0;
   }
 
-  .status-left,
+  .status-left {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    flex: 1;
+    white-space: nowrap;
+    overflow: hidden;
+  }
+
+  .quota-pill {
+    width: 38px;
+    height: 5px;
+    border-radius: 999px;
+    background: rgba(242, 237, 226, 0.1);
+    overflow: hidden;
+    flex-shrink: 0;
+  }
+
+  .quota-fill {
+    display: block;
+    height: 100%;
+    border-radius: 999px;
+    background: linear-gradient(90deg, var(--accent-verdigris), var(--accent-terra));
+  }
+
+  .status-storage,
+  .status-count {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .storage-compact,
+  .footer-lbl-compact {
+    display: none;
+  }
+
   .status-right {
     display: flex;
     align-items: center;
-    gap: 10px;
+    gap: 4px;
+    flex-shrink: 0;
+    white-space: nowrap;
   }
 
   .dot-sep {
     opacity: 0.45;
+    flex-shrink: 0;
   }
 
   .footer-btn {
     background: none;
     border: 0;
-    padding: 4px 8px;
+    height: 28px;
+    padding: 0 9px;
     border-radius: 6px;
     font: inherit;
     font-weight: 600;
     color: var(--ink-secondary);
     cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    white-space: nowrap;
   }
   .footer-btn:hover,
   .footer-btn.active {
     color: var(--ink-primary);
-    background: rgba(255, 255, 255, 0.06);
+    background: rgba(255, 255, 255, 0.07);
+  }
+
+  .footer-user {
+    max-width: 170px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--ink-muted);
+    font-weight: 500;
   }
 
   .drop-overlay {
@@ -1580,38 +1791,117 @@
     cursor: pointer;
   }
 
-  @media (max-width: 820px) {
-    .topbar {
-      padding: 10px 12px;
-      gap: 8px;
+  @media (max-width: 1040px) {
+    .footer-user,
+    .folder-tally {
+      display: none;
     }
-    .desktop-search {
+    .desktop-route-select {
+      max-width: 150px;
+    }
+  }
+
+  @media (max-width: 820px) {
+    .center-screen {
+      padding: 14px;
+    }
+    .compact-auth {
+      padding: 22px 18px;
+    }
+    .topbar {
+      padding: 8px 12px;
+      padding-top: calc(8px + env(safe-area-inset-top, 0px));
+      gap: 7px;
+    }
+    .desktop-search,
+    .desktop-route-select {
       display: none;
     }
     .mobile-search {
       display: block;
     }
     .search-in {
-      height: 42px;
+      height: 38px;
       font-size: 16px;
     }
     .bar-primary {
-      flex-wrap: wrap;
+      flex-wrap: nowrap;
+      gap: 8px;
+    }
+    .brand-btn {
+      font-size: 16.5px;
+      gap: 7px;
     }
     .top-actions {
-      flex-wrap: wrap;
-    }
-    .route-select {
-      height: 38px;
-      font-size: 14px;
-      max-width: 190px;
+      flex-wrap: nowrap;
+      gap: 6px;
     }
     .acc-chip {
-      height: 35px;
-      font-size: 13.5px;
+      height: 31px;
+      padding: 0 10px;
+      font-size: 12.5px;
+      max-width: 195px;
     }
     .acc-chip.subtle-chip {
       margin-left: 0;
+    }
+    .sync-status-strip,
+    .reconnect-strip {
+      padding: 7px 12px;
+      font-size: 12.5px;
+    }
+    .statusbar {
+      min-height: 40px;
+      padding: 5px 10px;
+      padding-bottom: calc(5px + env(safe-area-inset-bottom, 0px));
+      gap: 6px;
+      font-size: 11.5px;
+    }
+    .status-left {
+      gap: 6px;
+    }
+    .quota-pill {
+      width: 26px;
+      height: 4px;
+    }
+    .storage-full,
+    .footer-lbl-full {
+      display: none;
+    }
+    .storage-compact,
+    .footer-lbl-compact {
+      display: inline;
+    }
+    .status-right {
+      gap: 2px;
+    }
+    .footer-btn {
+      height: 30px;
+      padding: 0 7px;
+      font-size: 11.5px;
+    }
+  }
+
+  @media (max-width: 600px) {
+    .top-btn-label {
+      display: none;
+    }
+    .top-icon-pill {
+      width: 36px;
+      min-width: 36px;
+      padding: 0;
+    }
+    .upload-top-btn {
+      padding: 0 11px;
+      gap: 5px;
+    }
+  }
+
+  @media (max-width: 359px) {
+    .quota-pill,
+    .status-count,
+    .dot-sep {
+      display: none;
     }
   }
 </style>

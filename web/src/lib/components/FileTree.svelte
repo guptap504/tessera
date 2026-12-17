@@ -27,6 +27,8 @@
     onSelectFile,
     onUploadToFolder,
     onRefresh,
+    onSyncDrives,
+    onClearSearch,
     onOpenConnectDrive,
     onNotifyCopied,
     onTotalsChange,
@@ -44,6 +46,8 @@
     onSelectFile: (file: FileItem) => void
     onUploadToFolder: (folderId: string | null) => void
     onRefresh: () => Promise<void>
+    onSyncDrives?: () => void
+    onClearSearch?: () => void
     onOpenConnectDrive: () => void
     onNotifyCopied?: () => void
     onTotalsChange?: (totals: { activeFiles: number; folderCount: number }) => void
@@ -854,6 +858,48 @@
     <div class="col-act right">Links</div>
   </div>
 
+  <!-- Mobile Sort & New Folder Strip -->
+  {#if !isSearching && accounts.length > 0}
+    <div class="mobile-tree-bar">
+      <div class="mobile-sort-group">
+        <label class="sr-only" for="mobile-sort-select">Sort files by</label>
+        <select
+          id="mobile-sort-select"
+          class="mobile-sort-select"
+          value={sortBy}
+          onchange={(e) => {
+            const next = (e.currentTarget as HTMLSelectElement).value as SortField
+            sortBy = next
+            sortAsc = next === 'name' || next === 'account'
+          }}
+        >
+          <option value="name">Sort: Name</option>
+          <option value="date">Sort: Date</option>
+          <option value="size">Sort: Size</option>
+          <option value="account">Sort: Account</option>
+        </select>
+        <button
+          type="button"
+          class="mobile-sort-dir"
+          onclick={() => (sortAsc = !sortAsc)}
+          aria-label={sortAsc ? 'Ascending order (tap for descending)' : 'Descending order (tap for ascending)'}
+        >
+          {sortAsc ? '↑ Asc' : '↓ Desc'}
+        </button>
+      </div>
+
+      {#if viewSection === 'files'}
+        <button
+          type="button"
+          class="new-folder-pill mobile-folder-pill"
+          onclick={() => (creatingUnderParent = rootFolderId || null)}
+        >
+          + Folder
+        </button>
+      {/if}
+    </div>
+  {/if}
+
   {#if isSearching && searchRes}
     <div class="fzf-meta-strip">
       <div class="fzf-counts">
@@ -883,26 +929,55 @@
     }}
   >
     {#if initialTreeLoading && !isSearching && Object.keys(levels).length === 0}
-      <div class="tree-empty">Loading your files…</div>
+      <div class="tree-empty">
+        <p>Loading your files…</p>
+      </div>
     {:else if accounts.length === 0}
       <div class="tree-empty">
-        <h3>No Google accounts connected yet</h3>
-        <p>Connect your Google Drive accounts to see all your files and folders in one place.</p>
-        <button class="btn btn-primary" onclick={onOpenConnectDrive}>+ Add Google Account</button>
+        <div class="empty-card">
+          <h3>No Google accounts connected yet</h3>
+          <p>Connect your Google Drive accounts to browse and search every file in one unified view.</p>
+          <div class="empty-actions">
+            <button class="btn btn-primary" onclick={onOpenConnectDrive}>+ Add Google Account</button>
+          </div>
+        </div>
       </div>
     {:else if isSearching && searchLoading && !searchRes}
-      <div class="tree-empty">Searching…</div>
+      <div class="tree-empty">
+        <p>Searching…</p>
+      </div>
     {:else if viewModel.rows.length === 0}
       <div class="tree-empty">
-        {#if isSearching}
-          No files or folders matched "{searchQuery}".
-        {:else if viewSection === 'trash'}
-          Trash is empty.
-        {:else if anySyncing}
-          Syncing your Google Drive folders and files right now—they will appear here automatically in a moment…
-        {:else}
-          No files found yet. Tap <strong>Refresh</strong> to load files from Google Drive, or <strong>Upload</strong> to add a file.
-        {/if}
+        <div class="empty-card">
+          {#if isSearching}
+            <h3>No matches found</h3>
+            <p>Nothing matched <strong>"{searchQuery}"</strong> in this view.</p>
+            {#if onClearSearch}
+              <div class="empty-actions">
+                <button class="btn btn-sm" onclick={onClearSearch}>Clear Search</button>
+              </div>
+            {/if}
+          {:else if viewSection === 'trash'}
+            <h3>Trash is empty</h3>
+            <p>Files you move to Trash will appear here until restored or permanently deleted.</p>
+          {:else if anySyncing}
+            <h3>Syncing Google Drive…</h3>
+            <p>Your folders and files are being indexed right now and will appear here automatically.</p>
+          {:else}
+            <h3>No files in this view yet</h3>
+            <p>
+              Tap <strong>Refresh</strong> to sync metadata from Google Drive, or <strong>Upload</strong> to add a file directly.
+            </p>
+            <div class="empty-actions">
+              <button class="btn btn-sm btn-primary" onclick={() => onUploadToFolder(rootFolderId || null)}>
+                + Upload File
+              </button>
+              <button class="btn btn-sm" onclick={() => (onSyncDrives ? onSyncDrives() : void onRefresh())}>
+                ↻ Refresh Drives
+              </button>
+            </div>
+          {/if}
+        </div>
       </div>
     {:else}
       <div
@@ -997,13 +1072,13 @@
                     {#if folderAccs.length > 0}
                       <span class="sub-acc">
                         <i class="acc-dot" style="background: {folderAccs[0].color};"></i>
-                        <span>
+                        <span class="sub-acc-email">
                           {folderAccs[0].email}{folderAccs.length > 1 ? ` +${folderAccs.length - 1}` : ''}
                         </span>
                       </span>
                     {/if}
                     {#if totBytes > 0}
-                      <span>· {formatBytes(totBytes)}</span>
+                      <span class="sub-size">· {formatBytes(totBytes)}</span>
                     {/if}
                   </div>
                 </div>
@@ -1115,9 +1190,9 @@
                   <div class="mobile-sub">
                     <span class="sub-acc">
                       <i class="acc-dot" style="background: {f.accountColor};"></i>
-                      <span>{f.accountEmail}</span>
+                      <span class="sub-acc-email">{f.accountEmail}</span>
                     </span>
-                    <span>· {formatBytes(f.sizeBytes)}</span>
+                    <span class="sub-size">· {formatBytes(f.sizeBytes)}</span>
                   </div>
                 </div>
               </a>
@@ -1270,10 +1345,26 @@
   .tree-head,
   .tree-row {
     display: grid;
-    grid-template-columns: minmax(220px, 1fr) 245px 90px 110px 128px;
+    grid-template-columns: minmax(220px, 1fr) 235px 88px 108px 152px;
     align-items: center;
     column-gap: 12px;
     padding: 0 16px;
+  }
+
+  .mobile-tree-bar {
+    display: none;
+  }
+
+  .sr-only {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+    border: 0;
   }
 
   .tree-head {
@@ -1629,18 +1720,47 @@
   }
 
   .tree-empty {
-    padding: 56px 24px;
+    padding: 44px 18px;
     text-align: center;
     color: var(--ink-secondary);
     font-size: 14.5px;
     display: flex;
     flex-direction: column;
     align-items: center;
-    gap: 12px;
+    justify-content: center;
+    min-height: 240px;
   }
   .tree-empty p {
     margin: 0;
-    max-width: 380px;
+    max-width: 390px;
+    line-height: 1.5;
+  }
+  .empty-card {
+    width: 100%;
+    max-width: 410px;
+    padding: 24px 20px;
+    border-radius: var(--radius-md);
+    background: rgba(23, 26, 24, 0.72);
+    border: 1px solid var(--border-subtle);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 10px;
+  }
+  .empty-card h3 {
+    font-size: 17px;
+    color: var(--ink-primary);
+  }
+  .empty-card p strong {
+    color: var(--ink-primary);
+  }
+  .empty-actions {
+    margin-top: 6px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    flex-wrap: wrap;
   }
 
   .muted {
@@ -1651,7 +1771,7 @@
   @media (max-width: 960px) {
     .tree-head,
     .tree-row {
-      grid-template-columns: minmax(180px, 1fr) 190px 82px 116px;
+      grid-template-columns: minmax(175px, 1fr) 185px 80px 148px;
     }
     .col-date {
       display: none;
@@ -1665,11 +1785,75 @@
       display: none !important;
     }
 
+    .mobile-tree-bar {
+      min-height: 36px;
+      padding: 4px 12px;
+      background: #141816;
+      border-bottom: 1px solid var(--border-subtle);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-shrink: 0;
+    }
+
+    .mobile-sort-group {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+    }
+
+    .mobile-sort-select {
+      height: 28px;
+      padding: 0 8px;
+      border-radius: 6px;
+      border: 1px solid var(--border-subtle);
+      background: #101311;
+      color: var(--ink-secondary);
+      font-size: 12px;
+      font-weight: 600;
+    }
+
+    .mobile-sort-dir {
+      height: 28px;
+      padding: 0 8px;
+      border-radius: 6px;
+      border: 1px solid var(--border-subtle);
+      background: rgba(242, 237, 226, 0.04);
+      color: var(--ink-secondary);
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+
+    .mobile-folder-pill {
+      height: 28px;
+      padding: 0 10px;
+      font-size: 12px;
+      font-weight: 600;
+      display: inline-flex;
+      align-items: center;
+      white-space: nowrap;
+    }
+
+    .scope-bar,
+    .inline-folder-form,
+    .fzf-meta-strip {
+      padding-left: 12px;
+      padding-right: 12px;
+    }
+
     .tree-row {
       grid-template-columns: minmax(0, 1fr) auto;
       height: 60px;
       padding: 0 12px;
       column-gap: 8px;
+    }
+
+    .aux-row {
+      grid-template-columns: 1fr;
     }
 
     .row-main {
@@ -1689,16 +1873,17 @@
 
     .folder-name,
     .file-name {
-      font-size: 15px;
+      font-size: 14.5px;
     }
 
     .mobile-sub {
       display: flex;
       align-items: center;
-      gap: 6px;
+      gap: 5px;
       margin-top: 2px;
       font-size: 12px;
       color: var(--ink-muted);
+      min-width: 0;
       overflow: hidden;
       white-space: nowrap;
     }
@@ -1707,18 +1892,30 @@
       display: inline-flex;
       align-items: center;
       gap: 5px;
+      min-width: 0;
+      overflow: hidden;
+    }
+
+    .sub-acc-email {
+      min-width: 0;
       overflow: hidden;
       text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .sub-size {
+      flex-shrink: 0;
+      white-space: nowrap;
     }
 
     .act-btn {
-      height: 36px;
-      padding: 0 11px;
-      font-size: 12.5px;
+      height: 34px;
+      padding: 0 10px;
+      font-size: 12px;
     }
     .act-btn.icon-only {
-      width: 36px;
-      font-size: 15px;
+      width: 34px;
+      font-size: 14px;
     }
   }
 </style>

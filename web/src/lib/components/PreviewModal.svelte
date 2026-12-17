@@ -106,16 +106,20 @@
     onclick={(e) => e.stopPropagation()}
   >
     <header class="preview-header">
-      <div class="title-wrap">
-        <h3>{file.name}</h3>
-        <div class="provenance-row">
-          <span class="account-pill">
-            <span class="tile-swatch" style="background: {file.accountColor};"></span>
-            <strong>{file.accountEmail}</strong>
-          </span>
-          <span class="meta-chip">{formatBytes(file.sizeBytes)}</span>
-          <span class="meta-chip">{formatShortDate(file.createdAt)}</span>
+      <div class="header-top-line">
+        <div class="title-wrap">
+          <h3>{file.name}</h3>
+          <div class="provenance-row">
+            <span class="account-pill">
+              <span class="tile-swatch" style="background: {file.accountColor};"></span>
+              <strong>{file.accountEmail}</strong>
+            </span>
+            <span class="meta-chip">{formatBytes(file.sizeBytes)}</span>
+            <span class="meta-chip">{formatShortDate(file.createdAt)}</span>
+          </div>
         </div>
+
+        <button class="btn btn-sm btn-ghost btn-icon close-top-btn" onclick={onClose} aria-label="Close">✕</button>
       </div>
 
       <div class="header-actions">
@@ -132,7 +136,6 @@
             Download
           </a>
         {/if}
-        <button class="btn btn-sm btn-ghost" onclick={onClose} aria-label="Close">✕</button>
       </div>
     </header>
 
@@ -195,13 +198,19 @@
   }
 
   .preview-header {
-    padding: 14px 16px;
+    padding: 13px 16px;
     border-bottom: 1px solid var(--border-subtle);
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .header-top-line {
     display: flex;
     align-items: flex-start;
     justify-content: space-between;
-    gap: 12px;
-    flex-wrap: wrap;
+    gap: 10px;
+    min-width: 0;
   }
 
   .title-wrap {
@@ -210,9 +219,9 @@
   }
 
   .title-wrap h3 {
-    font-size: 17px;
+    font-size: 16.5px;
     margin-bottom: 6px;
-    word-break: break-word;
+    overflow-wrap: anywhere;
   }
 
   .provenance-row {
@@ -220,11 +229,13 @@
     align-items: center;
     gap: 8px;
     flex-wrap: wrap;
+    min-width: 0;
   }
 
   .meta-chip {
     font-size: 12.5px;
     color: var(--ink-secondary);
+    white-space: nowrap;
   }
 
   .header-actions {
@@ -232,6 +243,10 @@
     align-items: center;
     gap: 6px;
     flex-wrap: wrap;
+  }
+
+  .close-top-btn {
+    flex-shrink: 0;
   }
 
   .preview-stage {

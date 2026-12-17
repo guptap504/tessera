@@ -79,7 +79,7 @@
   .upload-dock {
     position: fixed;
     right: 16px;
-    bottom: calc(46px + env(safe-area-inset-bottom, 0px));
+    bottom: calc(50px + env(safe-area-inset-bottom, 0px));
     width: min(380px, calc(100vw - 24px));
     background: var(--bg-surface);
     border: 1px solid var(--border-strong);

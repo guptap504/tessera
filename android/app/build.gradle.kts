@@ -7,7 +7,7 @@ plugins {
 
 fun parseVersionName(): String {
     val raw = System.getenv("TESSERA_VERSION_NAME")?.trim().orEmpty()
-    if (raw.isEmpty()) return "0.3.0-dev"
+    if (raw.isEmpty()) return "0.3.1-dev"
     return raw.removePrefix("v").removePrefix("V")
 }
 
