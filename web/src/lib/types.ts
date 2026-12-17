@@ -10,8 +10,11 @@ export interface MeshStatus {
 
 export interface BootstrapState {
   hasOwner: boolean
+  allowSignup?: boolean
   authenticated: boolean
   username?: string
+  userId?: string
+  isAdmin?: boolean
   csrfToken?: string
   hasOAuthConfig: boolean
   hasBuiltinOAuth?: boolean
@@ -193,6 +196,8 @@ export interface UpdateStatusView {
   currentVersion: string
   latestVersion?: string
   releaseUrl?: string
+  apkDownloadUrl?: string
+  isAndroidApk?: boolean
   publishedAt?: string
   updateAvailable: boolean
   isDevBuild: boolean

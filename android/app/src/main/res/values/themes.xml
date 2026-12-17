@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.Tessera" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#0E110F</item>
+        <item name="android:colorBackground">#0E110F</item>
+        <item name="android:statusBarColor">#151917</item>
+        <item name="android:navigationBarColor">#141816</item>
+    </style>
+</resources>

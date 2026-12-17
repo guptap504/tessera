@@ -17,15 +17,29 @@ import (
 	"tessera/internal/crypto"
 	"tessera/internal/gdrive"
 	"tessera/internal/netinfo"
-	"tessera/internal/router"
-	"tessera/internal/search"
 	"tessera/internal/store"
 	"tessera/internal/updater"
 )
 
-const sessionCookieName = "tessera_session"
+const (
+	sessionCookieName    = "tessera_session"
+	oauthLoginCookieName = "tessera_oauth_login"
+)
+
+type pendingGoogleLogin struct {
+	stateHash       string
+	browserBindHash string
+	codeVerifier    string
+	redirectURI     string
+	scopeMode       string
+	forcedConsent   bool
+	expiresAt       time.Time
+}
 
 type Config struct {
+	DataDir                  string
+	DisallowSignup           bool
+	AndroidLoopbackBridge    bool
 	ListenAddr               string
 	TailscaleOnly            bool
 	MaxUploadBytes           int64
@@ -43,6 +57,7 @@ type Config struct {
 	UpdateInitialDelay       time.Duration
 	UpdateCheckInterval      time.Duration
 	AutoSyncTickUnit         time.Duration
+	CloudSyncDebounce        time.Duration
 	DisableBackgroundLoops   bool
 	OnSelfUpdateReady        func(newVersion, exePath string)
 }
@@ -57,34 +72,31 @@ type accountSyncState struct {
 }
 
 type Server struct {
-	store            *store.Store
-	vault            *crypto.Vault
+	tenants          *tenantManager
+	rootVault        *crypto.Vault
 	drive            *gdrive.Client
-	selector         *router.Selector
-	index            *search.Index
 	updater          *updater.Manager
 	cfg              Config
 	mux              *http.ServeMux
 	limiter          *ipRateLimiter
-	tokenMu          sync.Mutex
-	syncMu           sync.Mutex
-	syncStates       map[string]*accountSyncState
+	loginMu          sync.Mutex
+	loginStates      map[string]pendingGoogleLogin
 	activeUploads    atomic.Int64
 	bgCtx            context.Context
 	bgCancel         context.CancelFunc
 	bgWg             sync.WaitGroup
 	closeOnce        sync.Once
-	autoSyncWakeCh   chan struct{}
 	autoUpdateWakeCh chan struct{}
-	schedMu          sync.Mutex
-	nextAutoSyncAt   *time.Time
 }
 
 type ctxKey int
 
-const sessionCtxKey ctxKey = 1
+const (
+	sessionCtxKey   ctxKey = 1
+	workspaceCtxKey ctxKey = 2
+)
 
-func New(st *store.Store, vault *crypto.Vault, driveClient *gdrive.Client, cfg Config) *Server {
+func New(seedStore *store.Store, vault *crypto.Vault, driveClient *gdrive.Client, cfg Config) *Server {
 	if cfg.MaxUploadBytes <= 0 {
 		cfg.MaxUploadBytes = 15 * 1024 * 1024 * 1024 // 15 GB default per-file cap
 	}
@@ -95,26 +107,25 @@ func New(st *store.Store, vault *crypto.Vault, driveClient *gdrive.Client, cfg C
 		driveClient = gdrive.NewClient()
 	}
 
-	idx := search.NewIndex()
-	_ = idx.Rebuild(context.Background(), st)
-
 	bgCtx, bgCancel := context.WithCancel(context.Background())
 
 	s := &Server{
-		store:            st,
-		vault:            vault,
+		rootVault:        vault,
 		drive:            driveClient,
-		selector:         router.NewSelector(st),
-		index:            idx,
 		cfg:              cfg,
 		mux:              http.NewServeMux(),
 		limiter:          newIPRateLimiter(10, time.Minute),
-		syncStates:       make(map[string]*accountSyncState),
+		loginStates:      make(map[string]pendingGoogleLogin),
 		bgCtx:            bgCtx,
 		bgCancel:         bgCancel,
-		autoSyncWakeCh:   make(chan struct{}, 1),
 		autoUpdateWakeCh: make(chan struct{}, 1),
 	}
+
+	tm, err := newTenantManager(s, cfg.DataDir, seedStore, vault)
+	if err != nil {
+		panic(fmt.Sprintf("initialize per-user SQLite tenant manager: %v", err))
+	}
+	s.tenants = tm
 
 	s.updater = updater.NewManager(updater.Config{
 		Repo:             cfg.GitHubRepo,
@@ -126,42 +137,51 @@ func New(st *store.Store, vault *crypto.Vault, driveClient *gdrive.Client, cfg C
 		VerifyBinaryExec: !cfg.UpdaterSkipExecVerify,
 		CanApplyNow:      s.isIdleForSelfUpdate,
 		OnChecked: func(checkedAt time.Time, latestVersion string) {
-			_ = st.RecordUpdateCheck(context.Background(), checkedAt, latestVersion)
+			if adminSt := s.tenants.AdminStore(); adminSt != nil {
+				_ = adminSt.RecordUpdateCheck(context.Background(), checkedAt, latestVersion)
+			}
 		},
 		OnApplied: func(newVersion, exePath string) {
-			_ = st.LogActivity(context.Background(), "APP_UPDATED", fmt.Sprintf("Installed Tessera update %s from GitHub Releases", newVersion), "")
+			if adminSt := s.tenants.AdminStore(); adminSt != nil {
+				_ = adminSt.LogActivity(context.Background(), "APP_UPDATED", fmt.Sprintf("Installed Tessera update %s from GitHub Releases", newVersion), "")
+			}
 			if cfg.OnSelfUpdateReady != nil {
 				cfg.OnSelfUpdateReady(newVersion, exePath)
 			}
 		},
 	})
-	if savedCfg, err := st.GetSystemSettings(context.Background()); err == nil {
-		s.updater.SeedPersistedState(savedCfg.LastUpdateCheckAt, savedCfg.LatestSeenVersion)
+	if adminSt := s.tenants.AdminStore(); adminSt != nil {
+		if savedCfg, err := adminSt.GetSystemSettings(context.Background()); err == nil {
+			s.updater.SeedPersistedState(savedCfg.LastUpdateCheckAt, savedCfg.LatestSeenVersion)
+		}
 	}
 
 	s.registerRoutes()
 
 	if !cfg.DisableBackgroundLoops {
-		s.bgWg.Add(2)
-		go s.runAutoSyncLoop(bgCtx)
+		s.tenants.StartExistingBackgroundLoops()
+		s.bgWg.Add(1)
 		go s.runAutoUpdateLoop(bgCtx)
 	}
 	return s
 }
 
-// Close stops background auto-sync and auto-update schedulers cleanly.
+// Close stops background auto-sync and auto-update schedulers and closes all per-user SQLite databases cleanly.
 func (s *Server) Close() {
 	s.closeOnce.Do(func() {
 		if s.bgCancel != nil {
 			s.bgCancel()
 		}
+		if s.tenants != nil {
+			s.tenants.Close()
+		}
 		s.bgWg.Wait()
 	})
 }
 
-// RebuildIndex forces a full refresh of the in-memory tree and fzf search index from SQLite.
-func (s *Server) RebuildIndex(ctx context.Context) error {
-	return s.index.Rebuild(ctx, s.store)
+// DownloadVerifiedAPKUpdate downloads and SHA-256-verifies tessera-android.apk from GitHub Releases into destPath.
+func (s *Server) DownloadVerifiedAPKUpdate(ctx context.Context, destPath string) (string, error) {
+	return s.updater.DownloadVerifiedAPK(ctx, destPath)
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -194,14 +214,17 @@ func (s *Server) registerRoutes() {
 		})
 	})
 	s.mux.HandleFunc("GET /api/bootstrap", s.handleBootstrap)
+	s.mux.HandleFunc("POST /api/auth/google/start", s.handleGoogleLoginStart)
+	s.mux.HandleFunc("POST /api/auth/google/manual-exchange", s.handleGoogleLoginManualExchange)
 	s.mux.HandleFunc("POST /api/auth/setup", s.handleAuthSetup)
+	s.mux.HandleFunc("POST /api/auth/register", s.handleAuthRegister)
 	s.mux.HandleFunc("POST /api/auth/login", s.handleAuthLogin)
 	s.mux.HandleFunc("POST /api/auth/logout", s.requireAuth(s.handleAuthLogout))
 
-	// Google OAuth callback (GET browser redirect; validated by single-use 256-bit CSPRNG state + PKCE verifier)
+	// Google OAuth callback (GET browser redirect; validated by user-scoped 256-bit CSPRNG state + PKCE + session match)
 	s.mux.HandleFunc("GET /api/oauth/google/callback", s.handleGoogleCallback)
 
-	// Protected API endpoints
+	// Protected API endpoints (strictly isolated to the authenticated user's SQLite workspace)
 	s.mux.HandleFunc("GET /api/oauth/config", s.requireAuth(s.handleGetOAuthConfig))
 	s.mux.HandleFunc("POST /api/oauth/config", s.requireAuth(s.handleSaveOAuthConfig))
 	s.mux.HandleFunc("DELETE /api/oauth/config", s.requireAuth(s.handleResetOAuthConfig))
@@ -250,18 +273,52 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/", s.handleSPA)
 }
 
-func (s *Server) currentSession(r *http.Request) (*store.Session, error) {
+func parseUserScopedToken(raw string) (userID, token string, ok bool) {
+	trimmed := strings.TrimSpace(raw)
+	uid, tok, hasDot := strings.Cut(trimmed, ".")
+	if !hasDot || !isValidUserID(uid) || strings.TrimSpace(tok) == "" {
+		return "", "", false
+	}
+	return uid, tok, true
+}
+
+func (s *Server) currentSession(r *http.Request) (*userWorkspace, *store.Session, error) {
 	cookie, err := r.Cookie(sessionCookieName)
 	if err != nil || strings.TrimSpace(cookie.Value) == "" {
-		return nil, store.ErrNotFound
+		return nil, nil, store.ErrNotFound
 	}
-	return s.store.GetValidSessionByTokenHash(r.Context(), crypto.HashToken(cookie.Value), time.Now().UTC())
+	rawCookie := strings.TrimSpace(cookie.Value)
+
+	if uid, rawTok, ok := parseUserScopedToken(rawCookie); ok {
+		ws, err := s.tenants.GetWorkspace(uid)
+		if err != nil {
+			return nil, nil, store.ErrNotFound
+		}
+		sess, err := ws.store.GetValidSessionByTokenHash(r.Context(), crypto.HashToken(rawTok), time.Now().UTC())
+		if err != nil {
+			return nil, nil, err
+		}
+		return ws, sess, nil
+	}
+
+	// Backward compatibility for an in-flight browser session created prior to upgrading a single-user tessera.db
+	if ws, err := s.tenants.GetWorkspace("u_legacy_owner"); err == nil {
+		if sess, sErr := ws.store.GetValidSessionByTokenHash(r.Context(), crypto.HashToken(rawCookie), time.Now().UTC()); sErr == nil {
+			return ws, sess, nil
+		}
+	}
+	return nil, nil, store.ErrNotFound
+}
+
+func (s *Server) workspaceFromCtx(ctx context.Context) *userWorkspace {
+	ws, _ := ctx.Value(workspaceCtxKey).(*userWorkspace)
+	return ws
 }
 
 func (s *Server) requireAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		sess, err := s.currentSession(r)
-		if err != nil {
+		ws, sess, err := s.currentSession(r)
+		if err != nil || ws == nil {
 			writeErr(w, http.StatusUnauthorized, "AUTH_REQUIRED", "Authentication required.")
 			return
 		}
@@ -273,59 +330,61 @@ func (s *Server) requireAuth(next http.HandlerFunc) http.HandlerFunc {
 			}
 		}
 		ctx := context.WithValue(r.Context(), sessionCtxKey, sess)
+		ctx = context.WithValue(ctx, workspaceCtxKey, ws)
 		next(w, r.WithContext(ctx))
 	}
 }
 
-// getValidAccessToken decrypts an account's Google access token, transparently refreshing it if near expiry.
-func (s *Server) getValidAccessToken(ctx context.Context, accountID string) (string, *store.DriveAccount, error) {
-	acc, err := s.store.GetDriveAccount(ctx, accountID)
+// getValidAccessToken decrypts an account's Google access token inside this user's isolated vault,
+// transparently refreshing it if near expiry without blocking any other user's requests.
+func (ws *userWorkspace) getValidAccessToken(ctx context.Context, accountID string) (string, *store.DriveAccount, error) {
+	acc, err := ws.store.GetDriveAccount(ctx, accountID)
 	if err != nil {
 		return "", nil, err
 	}
 	if time.Now().UTC().Add(90 * time.Second).Before(acc.TokenExpiry) {
-		tok, err := s.vault.Open(acc.AccessTokenEnc)
+		tok, err := ws.vault.Open(acc.AccessTokenEnc)
 		if err != nil {
 			return "", nil, fmt.Errorf("decrypt access token: %w", err)
 		}
 		return tok, acc, nil
 	}
 
-	s.tokenMu.Lock()
-	defer s.tokenMu.Unlock()
+	ws.tokenMu.Lock()
+	defer ws.tokenMu.Unlock()
 
-	// Re-check under lock in case another goroutine refreshed it
-	acc, err = s.store.GetDriveAccount(ctx, accountID)
+	// Re-check under per-user lock in case another goroutine for this user refreshed it
+	acc, err = ws.store.GetDriveAccount(ctx, accountID)
 	if err != nil {
 		return "", nil, err
 	}
 	if time.Now().UTC().Add(90 * time.Second).Before(acc.TokenExpiry) {
-		tok, err := s.vault.Open(acc.AccessTokenEnc)
+		tok, err := ws.vault.Open(acc.AccessTokenEnc)
 		return tok, acc, err
 	}
 
-	resolved, err := s.resolveOAuthCredentials(ctx, nil)
+	resolved, err := ws.resolveOAuthCredentials(ctx, nil)
 	if err != nil {
 		return "", nil, err
 	}
 	clientID := resolved.ClientID
 	clientSecret := resolved.ClientSecret
-	refreshTok, err := s.vault.Open(acc.RefreshTokenEnc)
+	refreshTok, err := ws.vault.Open(acc.RefreshTokenEnc)
 	if err != nil {
 		return "", nil, fmt.Errorf("decrypt refresh token: %w", err)
 	}
 
-	refreshed, err := s.drive.RefreshAccessToken(ctx, clientID, clientSecret, refreshTok)
+	refreshed, err := ws.srv.drive.RefreshAccessToken(ctx, clientID, clientSecret, refreshTok)
 	if err != nil {
-		_ = s.store.UpdateDriveAccountError(ctx, acc.ID, err.Error())
+		_ = ws.store.UpdateDriveAccountError(ctx, acc.ID, err.Error())
 		return "", nil, err
 	}
-	accessEnc, err := s.vault.Seal(refreshed.AccessToken)
+	accessEnc, err := ws.vault.Seal(refreshed.AccessToken)
 	if err != nil {
 		return "", nil, err
 	}
 	newExpiry := time.Now().UTC().Add(time.Duration(refreshed.ExpiresIn) * time.Second)
-	if err := s.store.UpdateDriveAccountTokens(ctx, acc.ID, accessEnc, newExpiry); err != nil {
+	if err := ws.store.UpdateDriveAccountTokens(ctx, acc.ID, accessEnc, newExpiry); err != nil {
 		return "", nil, err
 	}
 	acc.AccessTokenEnc = accessEnc

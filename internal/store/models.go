@@ -30,9 +30,11 @@ var TilePalette = []string{
 }
 
 type Owner struct {
-	Username     string    `json:"username"`
-	PasswordHash string    `json:"-"`
-	CreatedAt    time.Time `json:"createdAt"`
+	Username        string    `json:"username"`
+	PasswordHash    string    `json:"-"`
+	GoogleAccountID string    `json:"googleAccountId,omitempty"`
+	IsAdmin         bool      `json:"isAdmin,omitempty"`
+	CreatedAt       time.Time `json:"createdAt"`
 }
 
 type Session struct {
@@ -71,9 +73,10 @@ type DriveAccount struct {
 	AvatarURL       string     `json:"avatarUrl"`
 	AccessTokenEnc  string     `json:"-"`
 	RefreshTokenEnc string     `json:"-"`
-	TokenExpiry     time.Time  `json:"tokenExpiry"`
-	RootFolderID    string     `json:"rootFolderId"`
-	TotalBytes      *int64     `json:"totalBytes"`
+	TokenExpiry      time.Time  `json:"tokenExpiry"`
+	RootFolderID     string     `json:"rootFolderId"`
+	ChangesPageToken string     `json:"-"`
+	TotalBytes       *int64     `json:"totalBytes"`
 	UsedBytes       int64      `json:"usedBytes"`
 	TrashBytes      int64      `json:"trashBytes"`
 	AvailableBytes  *int64     `json:"availableBytes"`
@@ -210,6 +213,7 @@ type SystemSettings struct {
 	LastAutoSyncAt      *time.Time `json:"lastAutoSyncAt,omitempty"`
 	LastUpdateCheckAt   *time.Time `json:"lastUpdateCheckAt,omitempty"`
 	LatestSeenVersion   string     `json:"latestSeenVersion,omitempty"`
+	CloudSyncRev        string     `json:"cloudSyncRev,omitempty"`
 	UpdatedAt           *time.Time `json:"updatedAt,omitempty"`
 }
 
@@ -246,23 +250,41 @@ func (s *Store) HasOwner(ctx context.Context) (bool, error) {
 func (s *Store) GetOwner(ctx context.Context) (*Owner, error) {
 	var o Owner
 	var created string
-	err := s.db.QueryRowContext(ctx, `SELECT username, password_hash, created_at FROM owners WHERE id = 1`).
-		Scan(&o.Username, &o.PasswordHash, &created)
+	var adminInt int
+	err := s.db.QueryRowContext(ctx, `SELECT username, password_hash, google_account_id, is_admin, created_at FROM owners WHERE id = 1`).
+		Scan(&o.Username, &o.PasswordHash, &o.GoogleAccountID, &adminInt, &created)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
 	if err != nil {
 		return nil, err
 	}
+	o.IsAdmin = adminInt != 0
 	o.CreatedAt = parseTime(created)
 	return &o, nil
 }
 
 func (s *Store) CreateOwner(ctx context.Context, username, passwordHash string) (*Owner, error) {
+	return s.createOwnerRow(ctx, username, passwordHash, "", false)
+}
+
+func (s *Store) CreateOwnerWithRole(ctx context.Context, username, passwordHash string, isAdmin bool) (*Owner, error) {
+	return s.createOwnerRow(ctx, username, passwordHash, "", isAdmin)
+}
+
+func (s *Store) CreateGoogleOwner(ctx context.Context, username, googleAccountID string, isAdmin bool) (*Owner, error) {
+	return s.createOwnerRow(ctx, username, "!google-oauth-only!", strings.TrimSpace(googleAccountID), isAdmin)
+}
+
+func (s *Store) createOwnerRow(ctx context.Context, username, passwordHash, googleAccountID string, isAdmin bool) (*Owner, error) {
 	now := time.Now().UTC()
+	adminInt := 0
+	if isAdmin {
+		adminInt = 1
+	}
 	_, err := s.db.ExecContext(ctx,
-		`INSERT INTO owners (id, username, password_hash, created_at) VALUES (1, ?, ?, ?)`,
-		username, passwordHash, fmtTime(now),
+		`INSERT INTO owners (id, username, password_hash, google_account_id, is_admin, created_at) VALUES (1, ?, ?, ?, ?, ?)`,
+		username, passwordHash, googleAccountID, adminInt, fmtTime(now),
 	)
 	if err != nil {
 		if strings.Contains(strings.ToLower(err.Error()), "constraint") {
@@ -270,7 +292,18 @@ func (s *Store) CreateOwner(ctx context.Context, username, passwordHash string) 
 		}
 		return nil, err
 	}
-	return &Owner{Username: username, PasswordHash: passwordHash, CreatedAt: now}, nil
+	return &Owner{
+		Username:        username,
+		PasswordHash:    passwordHash,
+		GoogleAccountID: googleAccountID,
+		IsAdmin:         isAdmin,
+		CreatedAt:       now,
+	}, nil
+}
+
+func (s *Store) SetOwnerGoogleAccountID(ctx context.Context, googleAccountID string) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE owners SET google_account_id = ? WHERE id = 1`, strings.TrimSpace(googleAccountID))
+	return err
 }
 
 func (s *Store) CreateSession(ctx context.Context, sess Session) error {
@@ -466,6 +499,7 @@ const selectAccountSQL = `
 SELECT
 	a.id, a.google_account_id, a.email, a.display_name, a.alias, a.color, a.avatar_url,
 	a.access_token_enc, a.refresh_token_enc, a.token_expiry, a.root_folder_id,
+	COALESCE(a.changes_page_token, ''),
 	a.total_bytes, a.used_bytes, a.trash_bytes, a.scope_mode, a.status, a.last_error,
 	a.last_synced_at, a.sort_priority, a.created_at,
 	0 AS managed_files,
@@ -481,6 +515,7 @@ func scanDriveAccount(scanner interface{ Scan(dest ...any) error }) (DriveAccoun
 	err := scanner.Scan(
 		&a.ID, &a.GoogleAccountID, &a.Email, &a.DisplayName, &a.Alias, &a.Color, &a.AvatarURL,
 		&a.AccessTokenEnc, &a.RefreshTokenEnc, &expiryStr, &a.RootFolderID,
+		&a.ChangesPageToken,
 		&totalBytes, &a.UsedBytes, &a.TrashBytes, &a.ScopeMode, &a.Status, &a.LastError,
 		&syncedStr, &a.SortPriority, &createdStr,
 		&a.ManagedFiles, &a.ManagedBytes,
@@ -508,6 +543,18 @@ func scanDriveAccount(scanner interface{ Scan(dest ...any) error }) (DriveAccoun
 
 func (s *Store) GetDriveAccount(ctx context.Context, id string) (*DriveAccount, error) {
 	row := s.db.QueryRowContext(ctx, selectAccountSQL+` WHERE a.id = ?`, id)
+	acc, err := scanDriveAccount(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &acc, nil
+}
+
+func (s *Store) GetDriveAccountByGoogleID(ctx context.Context, googleAccountID string) (*DriveAccount, error) {
+	row := s.db.QueryRowContext(ctx, selectAccountSQL+` WHERE a.google_account_id = ?`, strings.TrimSpace(googleAccountID))
 	acc, err := scanDriveAccount(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
@@ -1635,13 +1682,14 @@ func DefaultSystemSettings() SystemSettings {
 func (s *Store) GetSystemSettings(ctx context.Context) (SystemSettings, error) {
 	cfg := DefaultSystemSettings()
 	var syncEn, intervalMin, updateEn int
-	var lastSync, lastCheck, latestVer, updatedStr sql.NullString
+	var lastSync, lastCheck, latestVer, cloudRev, updatedStr sql.NullString
 
 	err := s.db.QueryRowContext(ctx,
 		`SELECT auto_sync_enabled, auto_sync_interval_min, auto_update_enabled,
-		        last_auto_sync_at, last_update_check_at, latest_seen_version, updated_at
+		        last_auto_sync_at, last_update_check_at, latest_seen_version,
+		        COALESCE(cloud_sync_rev, ''), updated_at
 		 FROM system_settings WHERE id = 1`,
-	).Scan(&syncEn, &intervalMin, &updateEn, &lastSync, &lastCheck, &latestVer, &updatedStr)
+	).Scan(&syncEn, &intervalMin, &updateEn, &lastSync, &lastCheck, &latestVer, &cloudRev, &updatedStr)
 	if errors.Is(err, sql.ErrNoRows) {
 		return cfg, nil
 	}
@@ -1664,6 +1712,9 @@ func (s *Store) GetSystemSettings(ctx context.Context) (SystemSettings, error) {
 	}
 	if latestVer.Valid {
 		cfg.LatestSeenVersion = latestVer.String
+	}
+	if cloudRev.Valid {
+		cfg.CloudSyncRev = cloudRev.String
 	}
 	if updatedStr.Valid && updatedStr.String != "" {
 		t := parseTime(updatedStr.String)

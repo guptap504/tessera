@@ -23,7 +23,10 @@ import (
 	"time"
 )
 
-const DefaultRepo = "guptap504/tessera"
+const (
+	DefaultRepo         = "guptap504/tessera"
+	AndroidAPKAssetName = "tessera-android.apk"
+)
 
 type Config struct {
 	Repo             string
@@ -43,6 +46,8 @@ type Status struct {
 	CurrentVersion  string     `json:"currentVersion"`
 	LatestVersion   string     `json:"latestVersion,omitempty"`
 	ReleaseURL      string     `json:"releaseUrl,omitempty"`
+	APKDownloadURL  string     `json:"apkDownloadUrl,omitempty"`
+	IsAndroidAPK    bool       `json:"isAndroidApk,omitempty"`
 	PublishedAt     *time.Time `json:"publishedAt,omitempty"`
 	UpdateAvailable bool       `json:"updateAvailable"`
 	IsDevBuild      bool       `json:"isDevBuild"`
@@ -95,7 +100,7 @@ func NewManager(cfg Config) *Manager {
 	if cfg.HTTPClient == nil {
 		cfg.HTTPClient = &http.Client{Timeout: 2 * time.Minute}
 	}
-	if cfg.ExecutablePath == "" {
+	if cfg.ExecutablePath == "" && cfg.GOOS != "android" {
 		if exe, err := os.Executable(); err == nil {
 			if resolved, rErr := filepath.EvalSymlinks(exe); rErr == nil {
 				exe = resolved
@@ -103,7 +108,7 @@ func NewManager(cfg Config) *Manager {
 			cfg.ExecutablePath = exe
 		}
 	}
-	if cfg.ExecutablePath != "" {
+	if cfg.ExecutablePath != "" && cfg.GOOS != "android" {
 		CleanupStaleOldBinary(cfg.ExecutablePath)
 	}
 
@@ -112,6 +117,7 @@ func NewManager(cfg Config) *Manager {
 		cfg: cfg,
 		status: Status{
 			CurrentVersion: cfg.CurrentVersion,
+			IsAndroidAPK:   cfg.GOOS == "android",
 			IsDevBuild:     !okSemver,
 		},
 	}
@@ -252,6 +258,7 @@ func (m *Manager) CheckLatest(ctx context.Context) (Status, error) {
 	m.latestRel = rel
 	m.status.LatestVersion = rel.TagName
 	m.status.ReleaseURL = rel.HTMLURL
+	m.status.APKDownloadURL = findAssetURL(rel, AndroidAPKAssetName)
 	if rel.PublishedAt != "" {
 		if pub, pErr := time.Parse(time.RFC3339, rel.PublishedAt); pErr == nil {
 			m.status.PublishedAt = &pub
@@ -351,6 +358,9 @@ func (m *Manager) ApplyLatest(ctx context.Context, allowFromDev bool) (applied b
 		return false, rel.TagName, nil
 	}
 
+	if m.cfg.GOOS == "android" {
+		return false, "", errors.New("on Android, install signed APK updates via the system package installer")
+	}
 	if m.cfg.ExecutablePath == "" {
 		return false, "", errors.New("cannot determine current executable path for self-update")
 	}
@@ -459,6 +469,108 @@ func (m *Manager) ApplyLatest(ctx context.Context, allowFromDev bool) (applied b
 		m.cfg.OnApplied(rel.TagName, m.cfg.ExecutablePath)
 	}
 	return true, rel.TagName, nil
+}
+
+func findAssetURL(rel *githubRelease, assetName string) string {
+	if rel == nil {
+		return ""
+	}
+	for _, a := range rel.Assets {
+		if a.Name == assetName {
+			return a.BrowserDownloadURL
+		}
+	}
+	return ""
+}
+
+// DownloadVerifiedAPK downloads tessera-android.apk from the latest GitHub Release and verifies
+// its SHA-256 checksum against checksums.txt before writing destPath for Android's PackageInstaller.
+func (m *Manager) DownloadVerifiedAPK(ctx context.Context, destPath string) (newVersion string, err error) {
+	if strings.TrimSpace(destPath) == "" {
+		return "", errors.New("destination APK path is required")
+	}
+
+	m.mu.Lock()
+	if m.opInFlight {
+		m.mu.Unlock()
+		return "", errors.New("an update download is already in progress")
+	}
+	m.opInFlight = true
+	m.status.Updating = true
+	m.status.LastError = ""
+	m.status.Stage = "Checking latest GitHub release…"
+	m.mu.Unlock()
+
+	defer func() {
+		m.mu.Lock()
+		m.opInFlight = false
+		m.status.Updating = false
+		if err != nil {
+			m.status.LastError = err.Error()
+		}
+		m.status.Stage = ""
+		m.mu.Unlock()
+	}()
+
+	rel, err := m.fetchLatestRelease(ctx)
+	if err != nil {
+		return "", err
+	}
+
+	now := time.Now().UTC()
+	isNewer := IsNewerRelease(m.cfg.CurrentVersion, rel.TagName)
+	apkURL := findAssetURL(rel, AndroidAPKAssetName)
+	checksumsURL := findAssetURL(rel, "checksums.txt")
+
+	m.mu.Lock()
+	m.latestRel = rel
+	m.status.LastCheckedAt = &now
+	m.status.LatestVersion = rel.TagName
+	m.status.ReleaseURL = rel.HTMLURL
+	m.status.APKDownloadURL = apkURL
+	m.status.UpdateAvailable = isNewer
+	m.mu.Unlock()
+
+	if m.cfg.OnChecked != nil {
+		m.cfg.OnChecked(now, rel.TagName)
+	}
+
+	if apkURL == "" {
+		return "", fmt.Errorf("release %s does not include %s", rel.TagName, AndroidAPKAssetName)
+	}
+	if checksumsURL == "" {
+		return "", fmt.Errorf("release %s is missing checksums.txt for SHA-256 verification", rel.TagName)
+	}
+
+	m.setStage(fmt.Sprintf("Verifying SHA-256 manifest for %s…", rel.TagName))
+	expectedSHA, err := m.fetchExpectedChecksum(ctx, checksumsURL, AndroidAPKAssetName)
+	if err != nil {
+		return "", err
+	}
+
+	if err := os.MkdirAll(filepath.Dir(destPath), 0o755); err != nil {
+		return "", fmt.Errorf("create APK staging directory: %w", err)
+	}
+	partPath := destPath + ".part"
+	_ = os.Remove(partPath)
+	defer os.Remove(partPath)
+
+	m.setStage(fmt.Sprintf("Downloading %s (%s)…", rel.TagName, AndroidAPKAssetName))
+	actualSHA, err := m.downloadWithSHA256(ctx, apkURL, partPath)
+	if err != nil {
+		return "", err
+	}
+	if !strings.EqualFold(actualSHA, expectedSHA) {
+		return "", fmt.Errorf("APK SHA-256 checksum mismatch (expected %s, got %s)", expectedSHA, actualSHA)
+	}
+
+	m.setStage("Preparing Android package installer…")
+	_ = os.Remove(destPath)
+	if err := os.Rename(partPath, destPath); err != nil {
+		return "", fmt.Errorf("finalize verified APK: %w", err)
+	}
+	_ = os.Chmod(destPath, 0o644)
+	return rel.TagName, nil
 }
 
 func (m *Manager) fetchExpectedChecksum(ctx context.Context, checksumsURL, targetAssetName string) (string, error) {

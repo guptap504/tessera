@@ -24,8 +24,11 @@
 
   let bootLoading = $state(true)
   let hasOwner = $state(false)
+  let allowSignup = $state(true)
+  let hasBuiltinOAuth = $state(false)
   let authenticated = $state(false)
   let username = $state('')
+  let isAdmin = $state(true)
   let appVersion = $state('')
   let tailscale = $state<MeshStatus>({
     detected: false,
@@ -35,11 +38,14 @@
     listenAddr: '127.0.0.1:8480',
   })
 
-  // Auth form
-  let authUser = $state('admin')
+  // Auth state (Google Sign-In primary; local password fallback only if built without OAuth credentials)
+  let authMode = $state<'login' | 'register'>('login')
+  let authUser = $state('')
   let authPass = $state('')
   let authBusy = $state(false)
   let authErr = $state('')
+  let showRemoteLoginPaste = $state(false)
+  let remoteLoginCallbackUrl = $state('')
 
   // URL-synchronized route state
   let navSection = $state<NavSection>('files')
@@ -185,7 +191,9 @@
       showToast('ok', `Connected ${email} — syncing Drive in the background…`)
       window.history.replaceState(null, '', '/files')
     } else if (oauthState === 'error') {
-      showToast('err', `Could not connect Google account: ${params.get('reason') || 'cancelled'}`)
+      const reason = params.get('reason') || 'cancelled'
+      authErr = reason
+      showToast('err', `Google sign-in failed: ${reason}`)
       window.history.replaceState(null, '', '/files')
     }
 
@@ -346,10 +354,14 @@
     try {
       const data = await apiRequest<BootstrapState>('/api/bootstrap')
       hasOwner = data.hasOwner
+      allowSignup = data.allowSignup !== false
+      hasBuiltinOAuth = Boolean(data.hasBuiltinOAuth)
       authenticated = data.authenticated
       username = data.username || ''
+      isAdmin = data.isAdmin !== false
       appVersion = data.version || ''
       tailscale = data.tailscale
+      authMode = data.hasOwner ? 'login' : 'register'
       if (data.csrfToken) setCSRFToken(data.csrfToken)
       if (data.authenticated) {
         await refreshWorkspace()
@@ -362,19 +374,92 @@
     }
   }
 
+  async function startGoogleLogin() {
+    authBusy = true
+    authErr = ''
+    try {
+      const res = await apiRequest<{ authUrl: string; redirectUri: string }>('/api/auth/google/start', {
+        method: 'POST',
+        body: JSON.stringify({}),
+      })
+      const isRemoteLocalhostRedirect =
+        window.location.hostname !== 'localhost' &&
+        window.location.hostname !== '127.0.0.1' &&
+        res.redirectUri.includes('localhost')
+      if (isRemoteLocalhostRedirect) {
+        showRemoteLoginPaste = true
+        window.open(res.authUrl, '_blank', 'noopener')
+        authBusy = false
+      } else {
+        window.location.href = res.authUrl
+      }
+    } catch (err: any) {
+      authErr = err.message || 'Could not start Google Sign-In'
+      authBusy = false
+    }
+  }
+
+  async function submitRemoteGoogleLogin(e: Event) {
+    e.preventDefault()
+    authBusy = true
+    authErr = ''
+    try {
+      const res = await apiRequest<{
+        username?: string
+        csrfToken?: string
+        isAdmin?: boolean
+        email?: string
+        needsConsentUrl?: string
+      }>('/api/auth/google/manual-exchange', {
+        method: 'POST',
+        body: JSON.stringify({ callbackUrl: remoteLoginCallbackUrl }),
+      })
+      if (res.needsConsentUrl) {
+        remoteLoginCallbackUrl = ''
+        window.open(res.needsConsentUrl, '_blank', 'noopener')
+        showToast('ok', 'Please confirm Drive access in the opened Google tab, then paste the new URL.')
+        authBusy = false
+        return
+      }
+      if (res.csrfToken) setCSRFToken(res.csrfToken)
+      username = res.username || res.email || ''
+      isAdmin = res.isAdmin !== false
+      hasOwner = true
+      remoteLoginCallbackUrl = ''
+      showRemoteLoginPaste = false
+      await refreshWorkspace()
+      await resolvePreviewTarget(previewFileId)
+      authenticated = true
+      if (res.email) {
+        showToast('ok', `Signed in as ${res.email} — syncing Drive in the background…`)
+      }
+    } catch (err: any) {
+      authErr = err.message || 'Failed to complete Google Sign-In'
+    } finally {
+      authBusy = false
+    }
+  }
+
   async function submitAuth(e: Event) {
     e.preventDefault()
     authBusy = true
     authErr = ''
     try {
-      const endpoint = hasOwner ? '/api/auth/login' : '/api/auth/setup'
-      const res = await apiRequest<{ username: string; csrfToken: string }>(endpoint, {
+      const isRegister = !hasOwner || authMode === 'register'
+      const endpoint = !hasOwner
+        ? '/api/auth/setup'
+        : isRegister
+          ? '/api/auth/register'
+          : '/api/auth/login'
+      const res = await apiRequest<{ username: string; csrfToken: string; isAdmin?: boolean }>(endpoint, {
         method: 'POST',
         body: JSON.stringify({ username: authUser, password: authPass }),
       })
       setCSRFToken(res.csrfToken)
       username = res.username
+      isAdmin = res.isAdmin !== false
       hasOwner = true
+      authMode = 'login'
       authPass = ''
       await refreshWorkspace()
       await resolvePreviewTarget(previewFileId)
@@ -393,6 +478,11 @@
       // ignore
     }
     authenticated = false
+    authMode = 'login'
+    authUser = username
+    authPass = ''
+    showRemoteLoginPaste = false
+    remoteLoginCallbackUrl = ''
     setCSRFToken('')
     accounts = []
     pool = {
@@ -595,44 +685,158 @@
   </main>
 
 {:else if !authenticated}
+  {@const creatingAccount = !hasOwner || authMode === 'register'}
   <main class="center-screen">
-    <form class="compact-auth" onsubmit={submitAuth}>
-      <div class="auth-brand">
-        <span class="brand-mark"></span>
-        <h1>My Drive Files</h1>
-      </div>
-      <p class="auth-sub">
-        {hasOwner
-          ? 'Enter your password to view all your Google Drive files.'
-          : 'Create a username and password to get started.'}
-      </p>
+    {#if hasBuiltinOAuth}
+      <section class="compact-auth">
+        <div class="auth-brand">
+          <span class="brand-mark"></span>
+          <h1>My Drive Files</h1>
+        </div>
 
-      {#if authErr}
-        <div class="auth-error">{authErr}</div>
-      {/if}
+        <p class="auth-sub">
+          Sign in with Google to open your isolated vault and index your Google Drive automatically. You can link extra Google Drives anytime after signing in.
+        </p>
 
-      <label class="auth-lbl">
-        <span>Username</span>
-        <input class="input" bind:value={authUser} autocomplete="username" required />
-      </label>
+        {#if authErr}
+          <div class="auth-error">{authErr}</div>
+        {/if}
 
-      <label class="auth-lbl">
-        <span>Password</span>
-        <input
-          class="input"
-          type="password"
-          placeholder={hasOwner ? 'Your password' : 'At least 8 characters'}
-          bind:value={authPass}
-          autocomplete={hasOwner ? 'current-password' : 'new-password'}
-          minlength="8"
-          required
-        />
-      </label>
+        <button
+          type="button"
+          class="google-signin-btn"
+          onclick={startGoogleLogin}
+          disabled={authBusy}
+        >
+          <svg class="google-g" viewBox="0 0 24 24" aria-hidden="true">
+            <path
+              fill="#4285F4"
+              d="M23.49 12.27c0-.79-.07-1.54-.19-2.27H12v4.51h6.47c-.29 1.48-1.14 2.73-2.4 3.58v3h3.86c2.26-2.09 3.56-5.17 3.56-8.82z"
+            />
+            <path
+              fill="#34A853"
+              d="M12 24c3.24 0 5.95-1.08 7.93-2.91l-3.86-3c-1.08.72-2.45 1.16-4.07 1.16-3.13 0-5.78-2.11-6.73-4.96H1.29v3.09C3.26 21.3 7.31 24 12 24z"
+            />
+            <path
+              fill="#FBBC05"
+              d="M5.27 14.29c-.25-.72-.38-1.49-.38-2.29s.14-1.57.38-2.29V6.62H1.29a11.99 11.99 0 0 0 0 10.76l3.98-3.09z"
+            />
+            <path
+              fill="#EA4335"
+              d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.31 0 3.26 2.7 1.29 6.62l3.98 3.09c.95-2.85 3.6-4.96 6.73-4.96z"
+            />
+          </svg>
+          <span>{authBusy ? 'Redirecting to Google…' : 'Continue with Google'}</span>
+        </button>
 
-      <button class="btn btn-primary auth-submit" type="submit" disabled={authBusy}>
-        {authBusy ? 'Signing in…' : hasOwner ? 'Sign In' : 'Save & Continue'}
-      </button>
-    </form>
+        {#if showRemoteLoginPaste}
+          <form class="remote-login-box" onsubmit={submitRemoteGoogleLogin}>
+            <strong>Finish signing in on this device</strong>
+            <p>
+              After clicking Allow on Google in the other tab, copy the address bar link starting with
+              <code>http://localhost</code> and paste it here:
+            </p>
+            <div class="remote-login-row">
+              <input
+                class="input"
+                placeholder="Paste http://localhost:8480/... link"
+                bind:value={remoteLoginCallbackUrl}
+                required
+              />
+              <button class="btn btn-primary" type="submit" disabled={authBusy}>Finish</button>
+            </div>
+          </form>
+        {/if}
+
+        <p class="auth-footnote">
+          Metadata-only Drive indexing · Dedicated per-user SQLite database
+        </p>
+      </section>
+    {:else}
+      <form class="compact-auth" onsubmit={submitAuth}>
+        <div class="auth-brand">
+          <span class="brand-mark"></span>
+          <h1>My Drive Files</h1>
+        </div>
+
+        {#if hasOwner && allowSignup}
+          <div class="auth-tabs" role="tablist" aria-label="Authentication mode">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={authMode === 'login'}
+              class="auth-tab"
+              class:active={authMode === 'login'}
+              onclick={() => {
+                authMode = 'login'
+                authErr = ''
+              }}
+            >
+              Sign In
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={authMode === 'register'}
+              class="auth-tab"
+              class:active={authMode === 'register'}
+              onclick={() => {
+                authMode = 'register'
+                authErr = ''
+              }}
+            >
+              Create Account
+            </button>
+          </div>
+        {/if}
+
+        <p class="auth-sub">
+          {creatingAccount
+            ? 'Create an account with your own isolated SQLite vault.'
+            : 'Sign in to view all your connected Google Drive files.'}
+        </p>
+
+        {#if authErr}
+          <div class="auth-error">{authErr}</div>
+        {/if}
+
+        <label class="auth-lbl">
+          <span>Username</span>
+          <input
+            class="input"
+            placeholder={creatingAccount ? 'Choose a username' : 'Your username'}
+            bind:value={authUser}
+            autocomplete="username"
+            minlength="2"
+            maxlength="64"
+            required
+          />
+        </label>
+
+        <label class="auth-lbl">
+          <span>Password</span>
+          <input
+            class="input"
+            type="password"
+            placeholder={creatingAccount ? 'At least 8 characters' : 'Your password'}
+            bind:value={authPass}
+            autocomplete={creatingAccount ? 'new-password' : 'current-password'}
+            minlength="8"
+            required
+          />
+        </label>
+
+        <button class="btn btn-primary auth-submit" type="submit" disabled={authBusy}>
+          {authBusy
+            ? creatingAccount
+              ? 'Creating vault…'
+              : 'Signing in…'
+            : creatingAccount
+              ? 'Create Account'
+              : 'Sign In'}
+        </button>
+      </form>
+    {/if}
   </main>
 
 {:else}
@@ -851,9 +1055,9 @@
         <button
           class="footer-btn"
           onclick={() => openSettings('sync')}
-          title="Configure hourly auto-sync & automatic app updates"
+          title="Configure automatic Google Drive sync"
         >
-          Sync & Updates{appVersion ? ` (${appVersion})` : ''}
+          {isAdmin ? 'Sync & Updates' : 'Auto-Sync'}{isAdmin && appVersion ? ` (${appVersion})` : ''}
         </button>
         <button
           class="footer-btn"
@@ -862,7 +1066,9 @@
         >
           {navSection === 'trash' ? '← Back to Files' : 'Trash'}
         </button>
-        <button class="footer-btn" onclick={logout}>Sign Out</button>
+        <button class="footer-btn" onclick={logout}>
+          Sign Out{username ? ` (${username})` : ''}
+        </button>
       </div>
     </footer>
     {#if previewFile}
@@ -879,6 +1085,7 @@
         {accounts}
         {routingPolicy}
         {tailscale}
+        {isAdmin}
         onTabChange={(tab) => navigate({ settingsTab: tab }, { replace: true })}
         onClose={closeSettings}
         onRefreshAll={refreshWorkspace}
@@ -937,6 +1144,38 @@
     color: var(--ink-secondary);
   }
 
+  .auth-tabs {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 4px;
+    padding: 4px;
+    border-radius: 10px;
+    background: #101311;
+    border: 1px solid var(--border-subtle);
+  }
+
+  .auth-tab {
+    height: 34px;
+    border: 0;
+    border-radius: 7px;
+    background: transparent;
+    color: var(--ink-secondary);
+    font-size: 13.5px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background 0.14s ease, color 0.14s ease;
+  }
+
+  .auth-tab:hover {
+    color: var(--ink-primary);
+  }
+
+  .auth-tab.active {
+    background: var(--bg-surface);
+    color: var(--ink-primary);
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
+  }
+
   .auth-lbl {
     display: flex;
     flex-direction: column;
@@ -957,6 +1196,72 @@
     background: rgba(226, 85, 85, 0.16);
     color: #ffbaba;
     font-size: 13.5px;
+  }
+
+  .google-signin-btn {
+    min-height: 46px;
+    margin-top: 4px;
+    padding: 0 18px;
+    border-radius: 10px;
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    background: #f5f2eb;
+    color: #151816;
+    font-size: 15px;
+    font-weight: 700;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 11px;
+    cursor: pointer;
+    transition: transform 0.1s ease, background 0.14s ease, opacity 0.14s ease;
+  }
+  .google-signin-btn:hover:not(:disabled) {
+    background: #ffffff;
+  }
+  .google-signin-btn:active:not(:disabled) {
+    transform: translateY(1px);
+  }
+  .google-signin-btn:disabled {
+    opacity: 0.65;
+    cursor: not-allowed;
+  }
+
+  .google-g {
+    width: 19px;
+    height: 19px;
+    flex-shrink: 0;
+  }
+
+  .auth-footnote {
+    margin: 2px 0 0;
+    text-align: center;
+    font-size: 12px;
+    color: var(--ink-muted, var(--ink-secondary));
+    opacity: 0.8;
+  }
+
+  .remote-login-box {
+    padding: 12px;
+    border-radius: 10px;
+    background: #101311;
+    border: 1px solid var(--border-subtle);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    font-size: 13px;
+  }
+  .remote-login-box p {
+    margin: 0;
+    color: var(--ink-secondary);
+    line-height: 1.4;
+  }
+  .remote-login-row {
+    display: flex;
+    gap: 8px;
+  }
+  .remote-login-row .input {
+    flex: 1;
+    min-width: 0;
   }
 
   /* Dynamic viewport height handles iOS/Android browser bars cleanly */

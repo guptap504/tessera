@@ -12,7 +12,7 @@
 - **Metadata-Only Existing Drive Tree (`drive.metadata.readonly` + `drive.file`):** Automatically indexes all existing folders and files across connected Google Drives without downloading any pre-existing file contents.
 - **Responsive Mobile & Tablet UI:** Compact expandable file tree with `0ms` instant client-side search, email-based account identification, 1-click Google Drive link copying, and touch-friendly layouts for phones and iPads.
 - **Zero-Buffer Streaming Uploads (`O(1)` RAM):** Streams uploads directly into Google Drive's resumable API using automatic free-space routing or an explicit target email dropdown.
-- **Built-In Background Service Installer:** Install and auto-start Tessera on boot/login across **macOS (`launchd`)**, **Linux (`systemd`)**, and **Windows (`Task Scheduler`)** with a single command.
+- **Built-In Background Service Installer & Self-Contained Android APK:** Auto-start Tessera on boot/login across **macOS (`launchd`)**, **Linux (`systemd`)**, and **Windows (`Task Scheduler`)**, or install the standalone **Android APK (`tessera-android.apk`)** with embedded on-device Go + SQLite and SHA-256-verified in-app GitHub Release updates.
 
 ---
 
@@ -67,7 +67,8 @@ tessera service uninstall   # stop and remove auto-start (preserves your data va
 | `-addr` | `127.0.0.1:8480` | HTTP listen address |
 | `-tailscale` | `false` | Listen on `0.0.0.0:8480` and enforce `-tailscale-only` |
 | `-tailscale-only` | `false` | Reject connections outside Tailscale (`100.64.0.0/10`) + loopback |
-| `-data` | `./data` (or OS app dir) | Directory for `tessera.db` and `master.key` (`0600`) |
+| `-data` | `./data` (or OS app dir) | Directory for per-user SQLite vaults (`users/<id>/vault.db`) and `master.key` (`0600`) |
+| `-allow-signup` | `true` | Allow new users to create isolated accounts (`TESSERA_ALLOW_SIGNUP=false` to lock) |
 | `-max-upload-gb` | `15` | Maximum single-file upload size in GiB |
 
 ---
@@ -80,4 +81,19 @@ Requirements: **Go 1.24+** and **Node.js 20+**.
 make all
 ```
 
-If `.env` contains `OAUTH_CLIENT_ID` and `OAUTH_CLIENT_SECRET`, `make` embeds them into the binary via `-ldflags`. In GitHub Actions (`.github/workflows/build.yml`), add `OAUTH_CLIENT_ID` and `OAUTH_CLIENT_SECRET` under **Repository Settings → Secrets and variables → Actions** so automated Windows, macOS, and Linux builds include zero-config Google sign-in. Push a `v*` tag (e.g. `git tag v1.0.0 && git push origin v1.0.0`) to publish a GitHub Release automatically.
+If `.env` contains `OAUTH_CLIENT_ID` and `OAUTH_CLIENT_SECRET`, `make` embeds them into the binary via `-ldflags`. In GitHub Actions (`.github/workflows/build.yml`), add `OAUTH_CLIENT_ID` and `OAUTH_CLIENT_SECRET` under **Repository Settings → Secrets and variables → Actions** so automated Windows, macOS, Linux, and Android builds include zero-config Google sign-in. Push a `v*` tag (e.g. `git tag v1.0.0 && git push origin v1.0.0`) to publish a GitHub Release automatically.
+
+### Android APK Release Signing Secrets (Seamless In-App Updates)
+
+Android requires every new release APK (`tessera-android.apk`) to be signed with the **same keystore** so users can upgrade in-place via **Settings → Sync & Updates → Update APK** without losing their on-device SQLite vaults. Generate a permanent release keystore once and add 4 secrets under **Repository Settings → Secrets and variables → Actions**:
+
+```bash
+keytool -genkeypair -v -keystore tessera-release.jks -storetype JKS \
+  -keyalg RSA -keysize 2048 -validity 10000 -alias tessera
+base64 -i tessera-release.jks | tr -d '\n'
+```
+
+- `ANDROID_KEYSTORE_BASE64`: single-line Base64 output of `tessera-release.jks`
+- `ANDROID_KEYSTORE_PASSWORD`: keystore password
+- `ANDROID_KEY_ALIAS`: `tessera`
+- `ANDROID_KEY_PASSWORD`: key password

@@ -22,7 +22,6 @@ import (
 	"tessera/internal/netinfo"
 	"tessera/internal/server"
 	"tessera/internal/service"
-	"tessera/internal/store"
 	"tessera/internal/updater"
 )
 
@@ -48,11 +47,17 @@ func main() {
 	addrFlag := flag.String("addr", "127.0.0.1:8480", "HTTP listen address (e.g. 127.0.0.1:8480 or 0.0.0.0:8480)")
 	tailscaleFlag := flag.Bool("tailscale", false, "Bind on all interfaces (:8480) and restrict access strictly to Tailscale mesh + localhost")
 	tailscaleOnlyFlag := flag.Bool("tailscale-only", false, "Reject requests outside Tailscale CGNAT/ULA and localhost")
-	dataDirFlag := flag.String("data", "", "Directory for SQLite database (tessera.db) and master.key (defaults to ./data or user app data)")
+	dataDirFlag := flag.String("data", "", "Directory for per-user SQLite databases (users/<id>/vault.db) and master.key")
 	maxUploadGB := flag.Int64("max-upload-gb", 15, "Maximum single-file upload size in GiB")
+	allowSignupFlag := flag.Bool("allow-signup", true, "Allow new users to register isolated per-user SQLite vaults")
 	flag.Parse()
 
 	loadDotEnv(".env")
+
+	allowSignup := *allowSignupFlag
+	if envSignup := strings.ToLower(strings.TrimSpace(os.Getenv("TESSERA_ALLOW_SIGNUP"))); envSignup == "0" || envSignup == "false" || envSignup == "no" {
+		allowSignup = false
+	}
 
 	dataDir := resolveDefaultRuntimeDataDir(*dataDirFlag)
 
@@ -77,12 +82,6 @@ func main() {
 		log.Fatalf("failed to initialize encryption vault: %v", err)
 	}
 
-	st, err := store.Open(filepath.Join(dataDir, "tessera.db"))
-	if err != nil {
-		log.Fatalf("failed to open SQLite store: %v", err)
-	}
-	defer st.Close()
-
 	staticAssets, err := frontendFS()
 	if err != nil {
 		log.Fatalf("failed to load embedded frontend assets: %v", err)
@@ -97,7 +96,9 @@ func main() {
 	}
 	restartCh := make(chan selfUpdateTarget, 1)
 
-	srvHandler := server.New(st, vault, gdrive.NewClient(), server.Config{
+	srvHandler := server.New(nil, vault, gdrive.NewClient(), server.Config{
+		DataDir:                  dataDir,
+		DisallowSignup:           !allowSignup,
 		ListenAddr:               listenAddr,
 		TailscaleOnly:            tailscaleOnly,
 		MaxUploadBytes:           (*maxUploadGB) * 1024 * 1024 * 1024,
@@ -146,7 +147,6 @@ func main() {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		_ = httpSrv.Shutdown(ctx)
 		cancel()
-		_ = st.Close()
 		if err := updater.ExecOrSpawnSelf(target.exePath, os.Args, os.Environ()); err != nil {
 			log.Fatalf("failed to restart into updated binary %s: %v", target.exePath, err)
 		}
@@ -310,7 +310,7 @@ func printStartupBanner(listenAddr, dataDir string, tailscaleOnly, hasBuiltinOAu
 	fmt.Println("│  TESSERA · Unified Multi-Account Google Drive Gateway        │")
 	fmt.Println("╰──────────────────────────────────────────────────────────────╯")
 	fmt.Printf("  Version    : %s\n", buildVersion)
-	fmt.Printf("  Data vault : %s\n", dataDir)
+	fmt.Printf("  Data root  : %s (1 SQLite DB per user)\n", dataDir)
 	fmt.Printf("  Local URL  : http://localhost:%s\n", port)
 	if hasBuiltinOAuth {
 		fmt.Println("  OAuth app  : built-in credentials active (zero-config Drive linking)")

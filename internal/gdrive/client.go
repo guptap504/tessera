@@ -115,6 +115,7 @@ type DownloadStream struct {
 // - "drive_full": full read/write access across the entire Google Drive
 func ScopesForMode(mode string) []string {
 	scopes := []string{
+		"https://www.googleapis.com/auth/drive.appdata",
 		"https://www.googleapis.com/auth/userinfo.email",
 		"https://www.googleapis.com/auth/userinfo.profile",
 	}
@@ -131,14 +132,24 @@ func ScopesForMode(mode string) []string {
 	}
 }
 
-// BuildAuthURL generates a Google OAuth2 authorization URL protected by CSRF state and PKCE S256.
+// BuildAuthURL generates a Google OAuth2 authorization URL protected by CSRF state and PKCE S256
+// forcing explicit consent (used when linking additional Drive accounts).
 func (c *Client) BuildAuthURL(clientID, redirectURI, state, codeChallenge, scopeMode string) string {
+	return c.BuildAuthURLWithPrompt(clientID, redirectURI, state, codeChallenge, scopeMode, "consent")
+}
+
+// BuildAuthURLWithPrompt generates a Google OAuth2 authorization URL with a configurable prompt
+// (e.g. "select_account" for fast 1-tap returning app sign-in, or "consent" when a refresh token is required).
+func (c *Client) BuildAuthURLWithPrompt(clientID, redirectURI, state, codeChallenge, scopeMode, prompt string) string {
+	if strings.TrimSpace(prompt) == "" {
+		prompt = "select_account"
+	}
 	v := url.Values{}
 	v.Set("client_id", clientID)
 	v.Set("redirect_uri", redirectURI)
 	v.Set("response_type", "code")
 	v.Set("access_type", "offline")
-	v.Set("prompt", "consent")
+	v.Set("prompt", prompt)
 	v.Set("include_granted_scopes", "true")
 	v.Set("scope", strings.Join(ScopesForMode(scopeMode), " "))
 	v.Set("state", state)

@@ -17,24 +17,29 @@ type systemSettingsView struct {
 	LatestSeenVersion   string     `json:"latestSeenVersion,omitempty"`
 }
 
-func (s *Server) buildSystemSettingsPayload(ctx context.Context) (map[string]any, error) {
-	cfg, err := s.store.GetSystemSettings(ctx)
+func (ws *userWorkspace) buildSystemSettingsPayload(ctx context.Context) (map[string]any, error) {
+	cfg, err := ws.store.GetSystemSettings(ctx)
 	if err != nil {
 		return nil, err
 	}
 
-	s.schedMu.Lock()
+	autoUpdateEn := cfg.AutoUpdateEnabled
+	if !ws.isAdmin {
+		autoUpdateEn = false
+	}
+
+	ws.schedMu.Lock()
 	var nextSync *time.Time
-	if cfg.AutoSyncEnabled && s.nextAutoSyncAt != nil {
-		t := *s.nextAutoSyncAt
+	if cfg.AutoSyncEnabled && ws.nextAutoSyncAt != nil {
+		t := *ws.nextAutoSyncAt
 		nextSync = &t
 	}
-	s.schedMu.Unlock()
+	ws.schedMu.Unlock()
 
 	view := systemSettingsView{
 		AutoSyncEnabled:     cfg.AutoSyncEnabled,
 		AutoSyncIntervalMin: cfg.AutoSyncIntervalMin,
-		AutoUpdateEnabled:   cfg.AutoUpdateEnabled,
+		AutoUpdateEnabled:   autoUpdateEn,
 		LastAutoSyncAt:      cfg.LastAutoSyncAt,
 		NextAutoSyncAt:      nextSync,
 		LastUpdateCheckAt:   cfg.LastUpdateCheckAt,
@@ -43,12 +48,14 @@ func (s *Server) buildSystemSettingsPayload(ctx context.Context) (map[string]any
 
 	return map[string]any{
 		"settings": view,
-		"update":   s.updater.Status(),
+		"update":   ws.srv.updater.Status(),
+		"isAdmin":  ws.isAdmin,
 	}, nil
 }
 
 func (s *Server) handleGetSystemSettings(w http.ResponseWriter, r *http.Request) {
-	payload, err := s.buildSystemSettingsPayload(r.Context())
+	ws := s.workspaceFromCtx(r.Context())
+	payload, err := ws.buildSystemSettingsPayload(r.Context())
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "DB_ERROR", "Failed to load system settings.")
 		return
@@ -57,6 +64,7 @@ func (s *Server) handleGetSystemSettings(w http.ResponseWriter, r *http.Request)
 }
 
 func (s *Server) handleSaveSystemSettings(w http.ResponseWriter, r *http.Request) {
+	ws := s.workspaceFromCtx(r.Context())
 	var req struct {
 		AutoSyncEnabled     bool `json:"autoSyncEnabled"`
 		AutoSyncIntervalMin int  `json:"autoSyncIntervalMinutes"`
@@ -74,14 +82,19 @@ func (s *Server) handleSaveSystemSettings(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	saved, err := s.store.SaveSystemSettings(r.Context(), req.AutoSyncEnabled, req.AutoSyncIntervalMin, req.AutoUpdateEnabled)
+	autoUpdateToSave := false
+	if ws.isAdmin {
+		autoUpdateToSave = req.AutoUpdateEnabled
+	}
+
+	saved, err := ws.store.SaveSystemSettings(r.Context(), req.AutoSyncEnabled, req.AutoSyncIntervalMin, autoUpdateToSave)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "DB_ERROR", "Failed to save system settings.")
 		return
 	}
 
-	s.wakeAutoSync()
-	if saved.AutoUpdateEnabled && s.updater.Status().UpdateAvailable {
+	ws.wakeAutoSync()
+	if ws.isAdmin && saved.AutoUpdateEnabled && s.updater.Status().UpdateAvailable {
 		s.wakeAutoUpdate()
 	}
 
@@ -89,16 +102,20 @@ func (s *Server) handleSaveSystemSettings(w http.ResponseWriter, r *http.Request
 	if saved.AutoSyncEnabled {
 		syncDesc = fmt.Sprintf("every %d min", saved.AutoSyncIntervalMin)
 	}
-	updDesc := "disabled"
-	if saved.AutoUpdateEnabled {
-		updDesc = "enabled"
+	if ws.isAdmin {
+		updDesc := "disabled"
+		if saved.AutoUpdateEnabled {
+			updDesc = "enabled"
+		}
+		_ = ws.store.LogActivity(r.Context(), "SETTINGS_UPDATED", fmt.Sprintf("Auto-sync: %s · Background auto-update: %s", syncDesc, updDesc), "")
+	} else {
+		_ = ws.store.LogActivity(r.Context(), "SETTINGS_UPDATED", fmt.Sprintf("Auto-sync: %s", syncDesc), "")
 	}
-	_ = s.store.LogActivity(r.Context(), "SETTINGS_UPDATED", fmt.Sprintf("Auto-sync: %s · Background auto-update: %s", syncDesc, updDesc), "")
 
 	// Wait briefly for scheduler goroutine to recompute nextAutoSyncAt so UI gets fresh timestamp immediately
 	time.Sleep(5 * time.Millisecond)
 
-	payload, err := s.buildSystemSettingsPayload(r.Context())
+	payload, err := ws.buildSystemSettingsPayload(r.Context())
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "DB_ERROR", "Failed to reload system settings.")
 		return
@@ -107,6 +124,12 @@ func (s *Server) handleSaveSystemSettings(w http.ResponseWriter, r *http.Request
 }
 
 func (s *Server) handleCheckForUpdates(w http.ResponseWriter, r *http.Request) {
+	ws := s.workspaceFromCtx(r.Context())
+	if !ws.isAdmin {
+		writeErr(w, http.StatusForbidden, "ADMIN_REQUIRED", "Only the server administrator can manage binary updates.")
+		return
+	}
+
 	st, err := s.updater.CheckLatest(r.Context())
 	if err != nil {
 		writeErr(w, http.StatusBadGateway, "UPDATE_CHECK_FAILED", err.Error())
@@ -114,18 +137,24 @@ func (s *Server) handleCheckForUpdates(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// If background auto-update is enabled and a newer release was just discovered, trigger installation in background
-	if cfg, cErr := s.store.GetSystemSettings(r.Context()); cErr == nil && cfg.AutoUpdateEnabled && st.UpdateAvailable {
+	if cfg, cErr := ws.store.GetSystemSettings(r.Context()); cErr == nil && cfg.AutoUpdateEnabled && st.UpdateAvailable {
 		s.wakeAutoUpdate()
 	}
 
-	payload, _ := s.buildSystemSettingsPayload(r.Context())
+	payload, _ := ws.buildSystemSettingsPayload(r.Context())
 	if payload == nil {
-		payload = map[string]any{"update": st}
+		payload = map[string]any{"update": st, "isAdmin": ws.isAdmin}
 	}
 	writeJSON(w, http.StatusOK, payload)
 }
 
 func (s *Server) handleApplyUpdate(w http.ResponseWriter, r *http.Request) {
+	ws := s.workspaceFromCtx(r.Context())
+	if !ws.isAdmin {
+		writeErr(w, http.StatusForbidden, "ADMIN_REQUIRED", "Only the server administrator can install binary updates.")
+		return
+	}
+
 	cur := s.updater.Status()
 	if cur.Updating {
 		writeJSON(w, http.StatusAccepted, map[string]any{
@@ -138,7 +167,9 @@ func (s *Server) handleApplyUpdate(w http.ResponseWriter, r *http.Request) {
 	go func() {
 		applied, newVer, err := s.updater.ApplyLatest(s.bgCtx, true)
 		if err != nil && s.bgCtx.Err() == nil {
-			_ = s.store.LogActivity(context.Background(), "UPDATE_FAILED", err.Error(), "")
+			if adminSt := s.tenants.AdminStore(); adminSt != nil {
+				_ = adminSt.LogActivity(context.Background(), "UPDATE_FAILED", err.Error(), "")
+			}
 			return
 		}
 		_ = applied
@@ -153,9 +184,9 @@ func (s *Server) handleApplyUpdate(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (s *Server) wakeAutoSync() {
+func (ws *userWorkspace) wakeAutoSync() {
 	select {
-	case s.autoSyncWakeCh <- struct{}{}:
+	case ws.autoSyncWakeCh <- struct{}{}:
 	default:
 	}
 }
@@ -171,16 +202,13 @@ func (s *Server) isIdleForSelfUpdate() bool {
 	if s.activeUploads.Load() > 0 {
 		return false
 	}
-	s.syncMu.Lock()
-	busy := len(s.syncStates) > 0
-	s.syncMu.Unlock()
-	return !busy
+	return !s.tenants.AnyActiveSyncs()
 }
 
-func (s *Server) runAutoSyncLoop(ctx context.Context) {
-	defer s.bgWg.Done()
+func (ws *userWorkspace) runAutoSyncLoop(ctx context.Context) {
+	defer ws.wsWg.Done()
 
-	tickUnit := s.cfg.AutoSyncTickUnit
+	tickUnit := ws.srv.cfg.AutoSyncTickUnit
 	if tickUnit <= 0 {
 		tickUnit = time.Minute
 	}
@@ -190,16 +218,16 @@ func (s *Server) runAutoSyncLoop(ctx context.Context) {
 			return
 		}
 
-		cfg, err := s.store.GetSystemSettings(ctx)
+		cfg, err := ws.store.GetSystemSettings(ctx)
 		if err != nil || !cfg.AutoSyncEnabled {
-			s.schedMu.Lock()
-			s.nextAutoSyncAt = nil
-			s.schedMu.Unlock()
+			ws.schedMu.Lock()
+			ws.nextAutoSyncAt = nil
+			ws.schedMu.Unlock()
 
 			select {
 			case <-ctx.Done():
 				return
-			case <-s.autoSyncWakeCh:
+			case <-ws.autoSyncWakeCh:
 				continue
 			}
 		}
@@ -228,43 +256,44 @@ func (s *Server) runAutoSyncLoop(ctx context.Context) {
 		}
 
 		nextAt := now.Add(waitDur)
-		s.schedMu.Lock()
-		s.nextAutoSyncAt = &nextAt
-		s.schedMu.Unlock()
+		ws.schedMu.Lock()
+		ws.nextAutoSyncAt = &nextAt
+		ws.schedMu.Unlock()
 
 		timer := time.NewTimer(waitDur)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
 			return
-		case <-s.autoSyncWakeCh:
+		case <-ws.autoSyncWakeCh:
 			timer.Stop()
 			continue
 		case <-timer.C:
 		}
 
 		// Re-verify still enabled before running
-		latestCfg, err := s.store.GetSystemSettings(ctx)
+		latestCfg, err := ws.store.GetSystemSettings(ctx)
 		if err != nil || !latestCfg.AutoSyncEnabled {
 			continue
 		}
 
 		ranAt := time.Now().UTC()
-		_ = s.store.RecordAutoSyncRun(ctx, ranAt)
+		_ = ws.store.RecordAutoSyncRun(ctx, ranAt)
+		_, _ = ws.PullCloudVaultSnapshot(ctx, "")
 
-		accounts, err := s.store.ListDriveAccounts(ctx)
+		accounts, err := ws.store.ListDriveAccounts(ctx)
 		if err != nil || len(accounts) == 0 {
 			continue
 		}
 		started := 0
 		for _, acc := range accounts {
 			if acc.Status == "active" {
-				s.startAccountSync(acc.ID)
+				ws.startAccountSync(acc.ID)
 				started++
 			}
 		}
 		if started > 0 {
-			_ = s.store.LogActivity(ctx, "AUTO_SYNC", fmt.Sprintf("Scheduled background sync started for %d Google Drive account(s)", started), "")
+			_ = ws.store.LogActivity(ctx, "AUTO_SYNC", fmt.Sprintf("Scheduled background sync started for %d Google Drive account(s)", started), "")
 		}
 	}
 }
@@ -297,10 +326,12 @@ func (s *Server) runAutoUpdateLoop(ctx context.Context) {
 		}
 
 		st, err := s.updater.CheckLatest(ctx)
-		if err == nil && st.UpdateAvailable {
-			if cfg, cErr := s.store.GetSystemSettings(ctx); cErr == nil && cfg.AutoUpdateEnabled {
-				if _, _, applyErr := s.updater.ApplyLatest(ctx, false); applyErr != nil && ctx.Err() == nil {
-					_ = s.store.LogActivity(context.Background(), "UPDATE_FAILED", applyErr.Error(), "")
+		if err == nil && st.UpdateAvailable && !st.IsAndroidAPK {
+			if adminSt := s.tenants.AdminStore(); adminSt != nil {
+				if cfg, cErr := adminSt.GetSystemSettings(ctx); cErr == nil && cfg.AutoUpdateEnabled {
+					if _, _, applyErr := s.updater.ApplyLatest(ctx, false); applyErr != nil && ctx.Err() == nil {
+						_ = adminSt.LogActivity(context.Background(), "UPDATE_FAILED", applyErr.Error(), "")
+					}
 				}
 			}
 		}

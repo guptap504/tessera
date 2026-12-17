@@ -50,6 +50,11 @@ func (s *Store) Close() error {
 	return s.db.Close()
 }
 
+// Path returns the filesystem path of this SQLite database.
+func (s *Store) Path() string {
+	return s.dbPath
+}
+
 // BackupTo creates a consistent online snapshot of the live SQLite database using VACUUM INTO.
 func (s *Store) BackupTo(ctx context.Context, destPath string) error {
 	_ = os.Remove(destPath)
@@ -68,6 +73,8 @@ CREATE TABLE IF NOT EXISTS owners (
 	id INTEGER PRIMARY KEY CHECK (id = 1),
 	username TEXT NOT NULL,
 	password_hash TEXT NOT NULL,
+	google_account_id TEXT NOT NULL DEFAULT '',
+	is_admin INTEGER NOT NULL DEFAULT 0,
 	created_at TEXT NOT NULL
 );
 
@@ -112,6 +119,7 @@ CREATE TABLE IF NOT EXISTS drive_accounts (
 	refresh_token_enc TEXT NOT NULL,
 	token_expiry TEXT NOT NULL,
 	root_folder_id TEXT NOT NULL DEFAULT '',
+	changes_page_token TEXT NOT NULL DEFAULT '',
 	total_bytes INTEGER,
 	used_bytes INTEGER NOT NULL DEFAULT 0,
 	trash_bytes INTEGER NOT NULL DEFAULT 0,
@@ -186,6 +194,7 @@ CREATE TABLE IF NOT EXISTS system_settings (
 	last_auto_sync_at TEXT,
 	last_update_check_at TEXT,
 	latest_seen_version TEXT NOT NULL DEFAULT '',
+	cloud_sync_rev TEXT NOT NULL DEFAULT '',
 	updated_at TEXT NOT NULL
 );
 `
@@ -196,6 +205,10 @@ CREATE TABLE IF NOT EXISTS system_settings (
 
 	// Online schema upgrades for existing tessera.db vaults
 	_, _ = s.db.Exec(`ALTER TABLE files ADD COLUMN origin TEXT NOT NULL DEFAULT 'tessera'`)
+	_, _ = s.db.Exec(`ALTER TABLE owners ADD COLUMN google_account_id TEXT NOT NULL DEFAULT ''`)
+	_, _ = s.db.Exec(`ALTER TABLE owners ADD COLUMN is_admin INTEGER NOT NULL DEFAULT 0`)
+	_, _ = s.db.Exec(`ALTER TABLE drive_accounts ADD COLUMN changes_page_token TEXT NOT NULL DEFAULT ''`)
+	_, _ = s.db.Exec(`ALTER TABLE system_settings ADD COLUMN cloud_sync_rev TEXT NOT NULL DEFAULT ''`)
 
 	// Upgrade legacy folder_drive_mappings PK (folder_id, account_id) -> (account_id, drive_folder_id) if needed
 	var pkCols string

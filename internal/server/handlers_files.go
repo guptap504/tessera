@@ -41,12 +41,13 @@ var safeInlineMimes = map[string]bool{
 }
 
 func (s *Server) handleListFolders(w http.ResponseWriter, r *http.Request) {
+	ws := s.workspaceFromCtx(r.Context())
 	all := r.URL.Query().Get("all") == "1"
 	var parentPtr *string
 	if pid := strings.TrimSpace(r.URL.Query().Get("parentId")); pid != "" {
 		parentPtr = &pid
 	}
-	folders, err := s.store.ListFolders(r.Context(), parentPtr, all)
+	folders, err := ws.store.ListFolders(r.Context(), parentPtr, all)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "DB_ERROR", "Failed to list folders.")
 		return
@@ -55,6 +56,7 @@ func (s *Server) handleListFolders(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleCreateFolder(w http.ResponseWriter, r *http.Request) {
+	ws := s.workspaceFromCtx(r.Context())
 	var req struct {
 		Name     string  `json:"name"`
 		Color    string  `json:"color"`
@@ -75,7 +77,7 @@ func (s *Server) handleCreateFolder(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	folder, err := s.store.CreateFolder(r.Context(), req.ParentID, name, color)
+	folder, err := ws.store.CreateFolder(r.Context(), req.ParentID, name, color)
 	if errors.Is(err, store.ErrNotFound) {
 		writeErr(w, http.StatusNotFound, "PARENT_NOT_FOUND", "Parent folder not found.")
 		return
@@ -84,12 +86,14 @@ func (s *Server) handleCreateFolder(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "DB_ERROR", "Failed to create folder.")
 		return
 	}
-	_ = s.index.RefreshMetadata(r.Context(), s.store)
-	_ = s.store.LogActivity(r.Context(), "FOLDER_CREATED", "Created unified folder "+folder.Name, "")
+	_ = ws.index.RefreshMetadata(r.Context(), ws.store)
+	_ = ws.store.LogActivity(r.Context(), "FOLDER_CREATED", "Created unified folder "+folder.Name, "")
+	ws.scheduleCloudVaultPush()
 	writeJSON(w, http.StatusCreated, map[string]any{"folder": folder})
 }
 
 func (s *Server) handleUpdateFolder(w http.ResponseWriter, r *http.Request) {
+	ws := s.workspaceFromCtx(r.Context())
 	id := r.PathValue("id")
 	var req struct {
 		Name      *string `json:"name"`
@@ -106,7 +110,7 @@ func (s *Server) handleUpdateFolder(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	updated, err := s.store.UpdateFolder(r.Context(), id, req.Name, req.Color, req.SetParent, req.ParentID)
+	updated, err := ws.store.UpdateFolder(r.Context(), id, req.Name, req.Color, req.SetParent, req.ParentID)
 	if errors.Is(err, store.ErrNotFound) {
 		writeErr(w, http.StatusNotFound, "NOT_FOUND", "Folder not found.")
 		return
@@ -119,13 +123,15 @@ func (s *Server) handleUpdateFolder(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "DB_ERROR", "Failed to update folder.")
 		return
 	}
-	_ = s.index.RefreshMetadata(r.Context(), s.store)
+	_ = ws.index.RefreshMetadata(r.Context(), ws.store)
+	ws.scheduleCloudVaultPush()
 	writeJSON(w, http.StatusOK, map[string]any{"folder": updated})
 }
 
 func (s *Server) handleDeleteFolder(w http.ResponseWriter, r *http.Request) {
+	ws := s.workspaceFromCtx(r.Context())
 	id := r.PathValue("id")
-	folder, err := s.store.GetFolder(r.Context(), id)
+	folder, err := ws.store.GetFolder(r.Context(), id)
 	if errors.Is(err, store.ErrNotFound) {
 		writeErr(w, http.StatusNotFound, "NOT_FOUND", "Folder not found.")
 		return
@@ -134,12 +140,13 @@ func (s *Server) handleDeleteFolder(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "DB_ERROR", "Failed to load folder.")
 		return
 	}
-	if err := s.store.DeleteFolder(r.Context(), id); err != nil {
+	if err := ws.store.DeleteFolder(r.Context(), id); err != nil {
 		writeErr(w, http.StatusInternalServerError, "DB_ERROR", "Failed to delete folder.")
 		return
 	}
-	_ = s.index.Rebuild(r.Context(), s.store)
-	_ = s.store.LogActivity(r.Context(), "FOLDER_DELETED", fmt.Sprintf("Deleted folder %s (contained files moved to Trash)", folder.Name), "")
+	_ = ws.index.Rebuild(r.Context(), ws.store)
+	_ = ws.store.LogActivity(r.Context(), "FOLDER_DELETED", fmt.Sprintf("Deleted folder %s (contained files moved to Trash)", folder.Name), "")
+	ws.scheduleCloudVaultPush()
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
 
@@ -156,6 +163,7 @@ func parsePositiveInt(raw string, def int) int {
 
 // handleListTree returns O(1) pre-aggregated child folders and paginated direct files for a tree level.
 func (s *Server) handleListTree(w http.ResponseWriter, r *http.Request) {
+	ws := s.workspaceFromCtx(r.Context())
 	q := r.URL.Query()
 	sortBy := strings.TrimSpace(q.Get("sortBy"))
 	if sortBy == "" {
@@ -169,7 +177,7 @@ func (s *Server) handleListTree(w http.ResponseWriter, r *http.Request) {
 		sortAsc = false
 	}
 
-	res, err := s.index.ListTreeLevel(r.Context(), s.store, search.TreeQuery{
+	res, err := ws.index.ListTreeLevel(r.Context(), ws.store, search.TreeQuery{
 		ParentFolderID: strings.TrimSpace(q.Get("parentId")),
 		AccountID:      strings.TrimSpace(q.Get("accountId")),
 		Trashed:        q.Get("trashed") == "1",
@@ -185,10 +193,11 @@ func (s *Server) handleListTree(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, res)
 }
 
-// handleSearch executes multi-core fzf extended fuzzy search over up to millions of indexed files & folders.
+// handleSearch executes multi-core fzf extended fuzzy search strictly inside this user's isolated index.
 func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
+	ws := s.workspaceFromCtx(r.Context())
 	q := r.URL.Query()
-	res, err := s.index.Search(r.Context(), s.store, search.SearchOptions{
+	res, err := ws.index.Search(r.Context(), ws.store, search.SearchOptions{
 		Query:        q.Get("q"),
 		AccountID:    strings.TrimSpace(q.Get("accountId")),
 		RootFolderID: strings.TrimSpace(q.Get("folderId")),
@@ -209,6 +218,7 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleListFiles(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
+	ws := s.workspaceFromCtx(ctx)
 	q := r.URL.Query()
 	folderID := strings.TrimSpace(q.Get("folderId"))
 	accountID := strings.TrimSpace(q.Get("accountId"))
@@ -222,9 +232,9 @@ func (s *Server) handleListFiles(w http.ResponseWriter, r *http.Request) {
 	}
 	offset := parsePositiveInt(q.Get("offset"), 0)
 
-	// Route query searches through the in-memory fzf engine instead of an unbounded SQL LIKE table scan
+	// Route query searches through the user's in-memory fzf engine instead of an unbounded SQL LIKE table scan
 	if queryStr != "" {
-		sr, err := s.index.Search(ctx, s.store, search.SearchOptions{
+		sr, err := ws.index.Search(ctx, ws.store, search.SearchOptions{
 			Query:        queryStr,
 			AccountID:    accountID,
 			RootFolderID: folderID,
@@ -256,7 +266,7 @@ func (s *Server) handleListFiles(w http.ResponseWriter, r *http.Request) {
 
 	// Single-level browse uses the O(1) CSR tree index
 	if !allLevels && kind == "" {
-		treeRes, err := s.index.ListTreeLevel(ctx, s.store, search.TreeQuery{
+		treeRes, err := ws.index.ListTreeLevel(ctx, ws.store, search.TreeQuery{
 			ParentFolderID: folderID,
 			AccountID:      accountID,
 			Trashed:        trashed,
@@ -289,7 +299,7 @@ func (s *Server) handleListFiles(w http.ResponseWriter, r *http.Request) {
 		Offset:    offset,
 	}
 
-	files, err := s.store.ListFiles(ctx, filter)
+	files, err := ws.store.ListFiles(ctx, filter)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "DB_ERROR", "Failed to list files.")
 		return
@@ -299,9 +309,9 @@ func (s *Server) handleListFiles(w http.ResponseWriter, r *http.Request) {
 	var breadcrumbs []store.Folder
 	if !trashed {
 		if folderID != "" {
-			breadcrumbs, _ = s.store.GetFolderBreadcrumbs(ctx, folderID)
+			breadcrumbs, _ = ws.store.GetFolderBreadcrumbs(ctx, folderID)
 		}
-		folders, _ = s.store.ListRawFolders(ctx)
+		folders, _ = ws.store.ListRawFolders(ctx)
 	}
 	if folders == nil {
 		folders = []store.Folder{}
@@ -318,8 +328,9 @@ func (s *Server) handleListFiles(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleGetFile(w http.ResponseWriter, r *http.Request) {
+	ws := s.workspaceFromCtx(r.Context())
 	id := r.PathValue("id")
-	fileRec, err := s.store.GetFile(r.Context(), id)
+	fileRec, err := ws.store.GetFile(r.Context(), id)
 	if errors.Is(err, store.ErrNotFound) {
 		writeErr(w, http.StatusNotFound, "NOT_FOUND", "File not found.")
 		return
@@ -333,8 +344,8 @@ func (s *Server) handleGetFile(w http.ResponseWriter, r *http.Request) {
 
 // ensureMirroredDriveFolder mirrors a virtual folder hierarchy inside an account's Tessera Drive folder
 // so files are cleanly organized even when browsing Google Drive directly.
-func (s *Server) ensureMirroredDriveFolder(ctx context.Context, accountID, accessToken, folderID string) (string, error) {
-	rootID, err := s.ensureAccountRootFolder(ctx, accountID, accessToken)
+func (ws *userWorkspace) ensureMirroredDriveFolder(ctx context.Context, accountID, accessToken, folderID string) (string, error) {
+	rootID, err := ws.ensureAccountRootFolder(ctx, accountID, accessToken)
 	if err != nil {
 		return "", err
 	}
@@ -342,22 +353,22 @@ func (s *Server) ensureMirroredDriveFolder(ctx context.Context, accountID, acces
 		return rootID, nil
 	}
 
-	chain, err := s.store.GetFolderBreadcrumbs(ctx, folderID)
+	chain, err := ws.store.GetFolderBreadcrumbs(ctx, folderID)
 	if err != nil {
 		return "", err
 	}
 
 	currParentDriveID := rootID
 	for _, fo := range chain {
-		if mappedID, err := s.store.GetFolderDriveMapping(ctx, fo.ID, accountID); err == nil && mappedID != "" {
+		if mappedID, err := ws.store.GetFolderDriveMapping(ctx, fo.ID, accountID); err == nil && mappedID != "" {
 			currParentDriveID = mappedID
 			continue
 		}
-		createdDriveID, err := s.drive.EnsureFolder(ctx, accessToken, fo.Name, currParentDriveID)
+		createdDriveID, err := ws.srv.drive.EnsureFolder(ctx, accessToken, fo.Name, currParentDriveID)
 		if err != nil {
 			return "", err
 		}
-		_ = s.store.SetFolderDriveMapping(ctx, fo.ID, accountID, createdDriveID)
+		_ = ws.store.SetFolderDriveMapping(ctx, fo.ID, accountID, createdDriveID)
 		currParentDriveID = createdDriveID
 	}
 	return currParentDriveID, nil
@@ -378,13 +389,14 @@ func (l *limitCountReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
-// handleStreamUpload pipes multipart file bytes directly to the selected Google Drive account
-// without buffering the file in RAM or writing temporary disk files.
+// handleStreamUpload pipes multipart file bytes directly to the user's selected Google Drive account
+// without buffering the file in RAM or touching any other user's SQLite database.
 func (s *Server) handleStreamUpload(w http.ResponseWriter, r *http.Request) {
 	s.activeUploads.Add(1)
 	defer s.activeUploads.Add(-1)
 
 	ctx := r.Context()
+	ws := s.workspaceFromCtx(ctx)
 	q := r.URL.Query()
 	folderID := strings.TrimSpace(q.Get("folderId"))
 	targetAccountID := strings.TrimSpace(q.Get("targetAccountId"))
@@ -441,7 +453,7 @@ func (s *Server) handleStreamUpload(w http.ResponseWriter, r *http.Request) {
 			fileName = "untitled"
 		}
 		if folderID != "" {
-			if _, err := s.store.GetFolder(ctx, folderID); err != nil {
+			if _, err := ws.store.GetFolder(ctx, folderID); err != nil {
 				writeErr(w, http.StatusNotFound, "FOLDER_NOT_FOUND", "Destination folder does not exist.")
 				return
 			}
@@ -451,7 +463,7 @@ func (s *Server) handleStreamUpload(w http.ResponseWriter, r *http.Request) {
 		if reserveSize < 0 {
 			reserveSize = 0
 		}
-		chosenAcc, release, err := s.selector.Select(ctx, reserveSize, targetAccountID)
+		chosenAcc, release, err := ws.selector.Select(ctx, reserveSize, targetAccountID)
 		if err != nil {
 			status := http.StatusConflict
 			code := "ROUTING_FAILED"
@@ -467,13 +479,13 @@ func (s *Server) handleStreamUpload(w http.ResponseWriter, r *http.Request) {
 		}
 		defer release()
 
-		accessToken, _, err := s.getValidAccessToken(ctx, chosenAcc.ID)
+		accessToken, _, err := ws.getValidAccessToken(ctx, chosenAcc.ID)
 		if err != nil {
 			writeErr(w, http.StatusBadGateway, "DRIVE_AUTH_ERROR", fmt.Sprintf("Failed to authenticate %s: %v", chosenAcc.Email, err))
 			return
 		}
 
-		driveParentID, err := s.ensureMirroredDriveFolder(ctx, chosenAcc.ID, accessToken, folderID)
+		driveParentID, err := ws.ensureMirroredDriveFolder(ctx, chosenAcc.ID, accessToken, folderID)
 		if err != nil {
 			writeErr(w, http.StatusBadGateway, "DRIVE_FOLDER_ERROR", fmt.Sprintf("Failed to prepare Drive folder on %s: %v", chosenAcc.Email, err))
 			return
@@ -500,7 +512,7 @@ func (s *Server) handleStreamUpload(w http.ResponseWriter, r *http.Request) {
 			finalSize = countedReader.readSum
 		}
 
-		savedFile, err := s.store.UpsertFile(ctx, store.FileInput{
+		savedFile, err := ws.store.UpsertFile(ctx, store.FileInput{
 			AccountID:   chosenAcc.ID,
 			FolderID:    folderPtr,
 			DriveFileID: uploaded.ID,
@@ -515,11 +527,12 @@ func (s *Server) handleStreamUpload(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		_ = s.index.UpsertSingleFile(ctx, s.store, savedFile.ID)
+		_ = ws.index.UpsertSingleFile(ctx, ws.store, savedFile.ID)
 
-		// Refresh account quota so subsequent uploads and the mosaic bar stay accurate
-		_ = s.syncAccountQuotaAndFiles(ctx, chosenAcc.ID, false)
-		_ = s.store.LogActivity(ctx, "FILE_UPLOADED", fmt.Sprintf("Uploaded %s (%s) -> %s", savedFile.Name, humanBytes(savedFile.SizeBytes), chosenAcc.Alias), chosenAcc.Email)
+		// Refresh account quota inside this user's isolated SQLite DB
+		_ = ws.syncAccountQuotaAndFiles(ctx, chosenAcc.ID, false)
+		_ = ws.store.LogActivity(ctx, "FILE_UPLOADED", fmt.Sprintf("Uploaded %s (%s) -> %s", savedFile.Name, humanBytes(savedFile.SizeBytes), chosenAcc.Alias), chosenAcc.Email)
+		ws.scheduleCloudVaultPush()
 
 		writeJSON(w, http.StatusCreated, map[string]any{"file": savedFile})
 		return
@@ -536,9 +549,10 @@ func (s *Server) handleDownloadFile(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) streamFileResponse(w http.ResponseWriter, r *http.Request, inlineRequested bool) {
 	ctx := r.Context()
+	ws := s.workspaceFromCtx(ctx)
 	id := r.PathValue("id")
 
-	fileRec, err := s.store.GetFile(ctx, id)
+	fileRec, err := ws.store.GetFile(ctx, id)
 	if errors.Is(err, store.ErrNotFound) {
 		writeErr(w, http.StatusNotFound, "NOT_FOUND", "File not found.")
 		return
@@ -553,7 +567,7 @@ func (s *Server) streamFileResponse(w http.ResponseWriter, r *http.Request, inli
 		return
 	}
 
-	accessToken, _, err := s.getValidAccessToken(ctx, fileRec.AccountID)
+	accessToken, _, err := ws.getValidAccessToken(ctx, fileRec.AccountID)
 	if err != nil {
 		writeErr(w, http.StatusBadGateway, "DRIVE_AUTH_ERROR", err.Error())
 		return
@@ -596,6 +610,7 @@ func (s *Server) streamFileResponse(w http.ResponseWriter, r *http.Request, inli
 
 func (s *Server) handleUpdateFile(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
+	ws := s.workspaceFromCtx(ctx)
 	id := r.PathValue("id")
 	var req struct {
 		Name      *string `json:"name"`
@@ -607,7 +622,7 @@ func (s *Server) handleUpdateFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	existing, err := s.store.GetFile(ctx, id)
+	existing, err := ws.store.GetFile(ctx, id)
 	if errors.Is(err, store.ErrNotFound) {
 		writeErr(w, http.StatusNotFound, "NOT_FOUND", "File not found.")
 		return
@@ -625,7 +640,7 @@ func (s *Server) handleUpdateFile(w http.ResponseWriter, r *http.Request) {
 		}
 		req.Name = &trimmed
 		if trimmed != existing.Name {
-			accessToken, _, err := s.getValidAccessToken(ctx, existing.AccountID)
+			accessToken, _, err := ws.getValidAccessToken(ctx, existing.AccountID)
 			if err != nil {
 				writeErr(w, http.StatusBadGateway, "DRIVE_AUTH_ERROR", err.Error())
 				return
@@ -637,7 +652,7 @@ func (s *Server) handleUpdateFile(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	updated, err := s.store.UpdateFile(ctx, id, req.Name, req.SetFolder, req.FolderID)
+	updated, err := ws.store.UpdateFile(ctx, id, req.Name, req.SetFolder, req.FolderID)
 	if errors.Is(err, store.ErrNotFound) {
 		writeErr(w, http.StatusNotFound, "FOLDER_NOT_FOUND", "Target folder not found.")
 		return
@@ -646,15 +661,17 @@ func (s *Server) handleUpdateFile(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "DB_ERROR", "Failed to update file.")
 		return
 	}
-	_ = s.index.UpsertSingleFile(ctx, s.store, updated.ID)
-	_ = s.store.LogActivity(ctx, "FILE_UPDATED", "Updated "+updated.Name, updated.AccountEmail)
+	_ = ws.index.UpsertSingleFile(ctx, ws.store, updated.ID)
+	_ = ws.store.LogActivity(ctx, "FILE_UPDATED", "Updated "+updated.Name, updated.AccountEmail)
+	ws.scheduleCloudVaultPush()
 	writeJSON(w, http.StatusOK, map[string]any{"file": updated})
 }
 
 func (s *Server) handleTrashFile(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
+	ws := s.workspaceFromCtx(ctx)
 	id := r.PathValue("id")
-	fileRec, err := s.store.GetFile(ctx, id)
+	fileRec, err := ws.store.GetFile(ctx, id)
 	if errors.Is(err, store.ErrNotFound) {
 		writeErr(w, http.StatusNotFound, "NOT_FOUND", "File not found.")
 		return
@@ -664,23 +681,25 @@ func (s *Server) handleTrashFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if accessToken, _, err := s.getValidAccessToken(ctx, fileRec.AccountID); err == nil {
+	if accessToken, _, err := ws.getValidAccessToken(ctx, fileRec.AccountID); err == nil {
 		tr := true
 		_ = s.drive.RenameOrTrashFile(ctx, accessToken, fileRec.DriveFileID, nil, &tr)
 	}
-	if err := s.store.SetFileTrashed(ctx, id, true); err != nil {
+	if err := ws.store.SetFileTrashed(ctx, id, true); err != nil {
 		writeErr(w, http.StatusInternalServerError, "DB_ERROR", "Failed to trash file.")
 		return
 	}
-	_ = s.index.UpsertSingleFile(ctx, s.store, id)
-	_ = s.store.LogActivity(ctx, "FILE_TRASHED", "Moved "+fileRec.Name+" to Trash", fileRec.AccountEmail)
+	_ = ws.index.UpsertSingleFile(ctx, ws.store, id)
+	_ = ws.store.LogActivity(ctx, "FILE_TRASHED", "Moved "+fileRec.Name+" to Trash", fileRec.AccountEmail)
+	ws.scheduleCloudVaultPush()
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
 
 func (s *Server) handleRestoreFile(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
+	ws := s.workspaceFromCtx(ctx)
 	id := r.PathValue("id")
-	fileRec, err := s.store.GetFile(ctx, id)
+	fileRec, err := ws.store.GetFile(ctx, id)
 	if errors.Is(err, store.ErrNotFound) {
 		writeErr(w, http.StatusNotFound, "NOT_FOUND", "File not found.")
 		return
@@ -690,23 +709,25 @@ func (s *Server) handleRestoreFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if accessToken, _, err := s.getValidAccessToken(ctx, fileRec.AccountID); err == nil {
+	if accessToken, _, err := ws.getValidAccessToken(ctx, fileRec.AccountID); err == nil {
 		tr := false
 		_ = s.drive.RenameOrTrashFile(ctx, accessToken, fileRec.DriveFileID, nil, &tr)
 	}
-	if err := s.store.SetFileTrashed(ctx, id, false); err != nil {
+	if err := ws.store.SetFileTrashed(ctx, id, false); err != nil {
 		writeErr(w, http.StatusInternalServerError, "DB_ERROR", "Failed to restore file.")
 		return
 	}
-	_ = s.index.UpsertSingleFile(ctx, s.store, id)
-	_ = s.store.LogActivity(ctx, "FILE_RESTORED", "Restored "+fileRec.Name+" from Trash", fileRec.AccountEmail)
+	_ = ws.index.UpsertSingleFile(ctx, ws.store, id)
+	_ = ws.store.LogActivity(ctx, "FILE_RESTORED", "Restored "+fileRec.Name+" from Trash", fileRec.AccountEmail)
+	ws.scheduleCloudVaultPush()
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
 
 func (s *Server) handleDeleteFilePermanent(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
+	ws := s.workspaceFromCtx(ctx)
 	id := r.PathValue("id")
-	fileRec, err := s.store.GetFile(ctx, id)
+	fileRec, err := ws.store.GetFile(ctx, id)
 	if errors.Is(err, store.ErrNotFound) {
 		writeErr(w, http.StatusNotFound, "NOT_FOUND", "File not found.")
 		return
@@ -721,7 +742,7 @@ func (s *Server) handleDeleteFilePermanent(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	accessToken, _, err := s.getValidAccessToken(ctx, fileRec.AccountID)
+	accessToken, _, err := ws.getValidAccessToken(ctx, fileRec.AccountID)
 	if err != nil {
 		writeErr(w, http.StatusBadGateway, "DRIVE_AUTH_ERROR", err.Error())
 		return
@@ -730,21 +751,23 @@ func (s *Server) handleDeleteFilePermanent(w http.ResponseWriter, r *http.Reques
 		writeErr(w, http.StatusBadGateway, "DRIVE_DELETE_FAILED", err.Error())
 		return
 	}
-	idxRow, hasIdxRow := s.store.GetIndexFileByID(ctx, id)
-	if err := s.store.DeleteFileRecord(ctx, id); err != nil {
+	idxRow, hasIdxRow := ws.store.GetIndexFileByID(ctx, id)
+	if err := ws.store.DeleteFileRecord(ctx, id); err != nil {
 		writeErr(w, http.StatusInternalServerError, "DB_ERROR", "Deleted remotely, failed to remove index entry.")
 		return
 	}
 	if hasIdxRow == nil {
-		_ = s.index.DeleteSingleFileByRowID(ctx, s.store, idxRow.RowID)
+		_ = ws.index.DeleteSingleFileByRowID(ctx, ws.store, idxRow.RowID)
 	}
-	_ = s.syncAccountQuotaAndFiles(ctx, fileRec.AccountID, false)
-	_ = s.store.LogActivity(ctx, "FILE_DELETED", "Permanently deleted "+fileRec.Name+" from Google Drive", fileRec.AccountEmail)
+	_ = ws.syncAccountQuotaAndFiles(ctx, fileRec.AccountID, false)
+	_ = ws.store.LogActivity(ctx, "FILE_DELETED", "Permanently deleted "+fileRec.Name+" from Google Drive", fileRec.AccountEmail)
+	ws.scheduleCloudVaultPush()
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
 
 func (s *Server) handleListActivity(w http.ResponseWriter, r *http.Request) {
-	logs, err := s.store.ListActivityLogs(r.Context(), 80)
+	ws := s.workspaceFromCtx(r.Context())
+	logs, err := ws.store.ListActivityLogs(r.Context(), 80)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "DB_ERROR", "Failed to load activity log.")
 		return
@@ -753,10 +776,12 @@ func (s *Server) handleListActivity(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleSystemBackup(w http.ResponseWriter, r *http.Request) {
-	tmpFile := filepath.Join(os.TempDir(), fmt.Sprintf("tessera-backup-%d.sqlite", time.Now().UnixNano()))
+	ws := s.workspaceFromCtx(r.Context())
+	tmpFile := filepath.Join(os.TempDir(), fmt.Sprintf("tessera-backup-%s-%d.sqlite", ws.userID, time.Now().UnixNano()))
 	defer os.Remove(tmpFile)
 
-	if err := s.store.BackupTo(r.Context(), tmpFile); err != nil {
+	// VACUUM INTO snapshots strictly this user's isolated SQLite database
+	if err := ws.store.BackupTo(r.Context(), tmpFile); err != nil {
 		writeErr(w, http.StatusInternalServerError, "BACKUP_FAILED", "Failed to snapshot SQLite database: "+err.Error())
 		return
 	}

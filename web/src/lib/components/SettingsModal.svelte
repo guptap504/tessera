@@ -15,6 +15,7 @@
     accounts,
     routingPolicy,
     tailscale,
+    isAdmin = true,
     onTabChange,
     onClose,
     onRefreshAll,
@@ -23,6 +24,7 @@
     accounts: DriveAccount[]
     routingPolicy: RoutingPolicy
     tailscale: MeshStatus
+    isAdmin?: boolean
     onTabChange?: (tab: 'drives' | 'routing' | 'sync' | 'oauth' | 'tailscale') => void
     onClose: () => void
     onRefreshAll: () => Promise<void>
@@ -48,6 +50,12 @@
     updating: false,
   })
   let updateWatchActive = $state(false)
+  let isAndroidApp = $derived(
+    Boolean(
+      updateStatus.isAndroidApk ||
+        (typeof window !== 'undefined' && (window as any).TesseraAndroid?.isAndroidApp?.())
+    )
+  )
 
   const SYNC_INTERVAL_OPTIONS = [
     { value: 15, label: 'Every 15 minutes' },
@@ -191,7 +199,7 @@
       )
       applySystemPayload(res)
       if (res.update.updateAvailable) {
-        if (autoUpdateEnabled) {
+        if (autoUpdateEnabled && !isAndroidApp) {
           updateWatchActive = true
           flashNotice(`Found ${res.update.latestVersion} — installing in background…`)
         } else {
@@ -208,6 +216,18 @@
   }
 
   async function installUpdateNow() {
+    const bridge = typeof window !== 'undefined' ? (window as any).TesseraAndroid : undefined
+    if (bridge?.triggerApkUpdate) {
+      errMsg = ''
+      updateWatchActive = true
+      flashNotice('Downloading & verifying signed APK from GitHub Releases…')
+      bridge.triggerApkUpdate()
+      return
+    }
+    if (isAndroidApp && updateStatus.apkDownloadUrl) {
+      window.open(updateStatus.apkDownloadUrl, '_blank', 'noopener')
+      return
+    }
     busy = true
     errMsg = ''
     try {
@@ -293,6 +313,17 @@
     const ctrl = new AbortController()
     void loadSystemSettings(ctrl.signal)
 
+    if (typeof window !== 'undefined') {
+      ;(window as any).__tesseraOnApkUpdateResult = (ok: boolean, msg: string) => {
+        updateWatchActive = false
+        if (ok) {
+          flashNotice(msg || 'Opening Android system updater…')
+        } else if (msg) {
+          errMsg = msg
+        }
+      }
+    }
+
     apiRequest<OAuthConfigView>('/api/oauth/config', { signal: ctrl.signal })
       .then((cfg) => {
         if (ctrl.signal.aborted) return
@@ -310,7 +341,12 @@
       })
       .catch(() => undefined)
 
-    return () => ctrl.abort()
+    return () => {
+      ctrl.abort()
+      if (typeof window !== 'undefined') {
+        delete (window as any).__tesseraOnApkUpdateResult
+      }
+    }
   })
 
   function flashNotice(msg: string) {
@@ -512,8 +548,8 @@
         Upload Settings
       </button>
       <button class:active={activeTab === 'sync'} onclick={() => selectTab('sync')}>
-        Sync & Updates
-        {#if updateStatus.updateAvailable}
+        {isAdmin ? 'Sync & Updates' : 'Auto-Sync'}
+        {#if isAdmin && updateStatus.updateAvailable}
           <span class="upd-dot" title="Update available"></span>
         {/if}
       </button>
@@ -709,27 +745,32 @@
           </div>
         </section>
 
-        <!-- GitHub Releases Background Auto-Update Card -->
+        <!-- GitHub Releases Background Auto-Update Card (server administrator / local app owner) -->
+        {#if isAdmin}
         <section class="pref-card">
           <div class="pref-row">
             <div class="pref-copy">
-              <strong>Automatic App Updates</strong>
+              <strong>{isAndroidApp ? 'App Updates (GitHub Releases APK)' : 'Automatic App Updates'}</strong>
               <p class="subtext">
-                Checks GitHub Releases and installs checksum-verified updates automatically in the background while idle.
+                {isAndroidApp
+                  ? 'Verifies SHA-256 checksums on new GitHub Release APKs and opens the Android system updater while keeping your local Drive data intact.'
+                  : 'Checks GitHub Releases and installs checksum-verified updates automatically in the background while idle.'}
               </p>
             </div>
-            <button
-              type="button"
-              role="switch"
-              aria-checked={autoUpdateEnabled}
-              aria-label="Toggle automatic background app updates"
-              class="switch-btn"
-              class:on={autoUpdateEnabled}
-              disabled={busy || !sysLoaded}
-              onclick={() => saveSystemPrefs(autoSyncEnabled, autoSyncIntervalMin, !autoUpdateEnabled)}
-            >
-              <span class="switch-knob"></span>
-            </button>
+            {#if !isAndroidApp}
+              <button
+                type="button"
+                role="switch"
+                aria-checked={autoUpdateEnabled}
+                aria-label="Toggle automatic background app updates"
+                class="switch-btn"
+                class:on={autoUpdateEnabled}
+                disabled={busy || !sysLoaded}
+                onclick={() => saveSystemPrefs(autoSyncEnabled, autoSyncIntervalMin, !autoUpdateEnabled)}
+              >
+                <span class="switch-knob"></span>
+              </button>
+            {/if}
           </div>
 
           <div class="version-grid">
@@ -796,12 +837,15 @@
 
               {#if updateStatus.updateAvailable && !updateStatus.updating}
                 <button class="btn btn-sm btn-primary" onclick={installUpdateNow} disabled={busy}>
-                  Install {updateStatus.latestVersion} Now
+                  {isAndroidApp
+                    ? `Update APK (${updateStatus.latestVersion})`
+                    : `Install ${updateStatus.latestVersion} Now`}
                 </button>
               {/if}
             </div>
           </div>
         </section>
+        {/if}
 
       {:else}
         <p class="subtext">When you upload new files, choose how an account is picked automatically:</p>
@@ -871,7 +915,7 @@
             <div class="adv-row">
               <div>
                 <strong>Database Backup</strong>
-                <p class="subtext">Download a copy of the local file index.</p>
+                <p class="subtext">Download a snapshot of your isolated SQLite vault database.</p>
               </div>
               <a class="btn btn-sm" href="/api/system/backup" download>Download Backup</a>
             </div>

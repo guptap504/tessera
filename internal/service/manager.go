@@ -89,7 +89,9 @@ func ResolvePaths(opts Options) (ResolvedPaths, error) {
 	if dataDir == "" {
 		defaultOSData := filepath.Join(baseDir, "data")
 		// If the permanent OS service vault already exists, keep using it across upgrades
-		if _, err := os.Stat(filepath.Join(defaultOSData, "tessera.db")); err == nil {
+		_, hasLegacyDB := os.Stat(filepath.Join(defaultOSData, "tessera.db"))
+		_, hasUsersDir := os.Stat(filepath.Join(defaultOSData, "users"))
+		if hasLegacyDB == nil || hasUsersDir == nil {
 			dataDir = defaultOSData
 		} else if info, err := os.Stat("./data"); err == nil && info.IsDir() {
 			// Otherwise preserve an existing ./data directory if the user configured accounts locally first

@@ -211,3 +211,86 @@ func TestSelfUpdaterChecksumVerificationAndAtomicSwap(t *testing.T) {
 		t.Fatal("expected CleanupStaleOldBinary to remove tessera.exe.old")
 	}
 }
+
+type handlerTransport struct {
+	h http.Handler
+}
+
+func (tr handlerTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	rec := httptest.NewRecorder()
+	tr.h.ServeHTTP(rec, req)
+	res := rec.Result()
+	res.Request = req
+	return res, nil
+}
+
+func TestDownloadVerifiedAndroidAPK(t *testing.T) {
+	apkBytes := []byte("PK\x03\x04-mock-signed-tessera-android-v0.3.0.apk")
+	tamper := true
+
+	const base = "http://mock-gh.internal"
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /repos/guptap504/tessera/releases/latest", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"tag_name":     "v0.3.0",
+			"draft":        false,
+			"prerelease":   false,
+			"html_url":     base + "/releases/tag/v0.3.0",
+			"published_at": "2026-12-17T12:00:00Z",
+			"assets": []map[string]any{
+				{
+					"name":                 "tessera-android.apk",
+					"browser_download_url": base + "/dl/tessera-android.apk",
+				},
+				{
+					"name":                 "checksums.txt",
+					"browser_download_url": base + "/dl/checksums.txt",
+				},
+			},
+		})
+	})
+	mux.HandleFunc("GET /dl/tessera-android.apk", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write(apkBytes)
+	})
+	mux.HandleFunc("GET /dl/checksums.txt", func(w http.ResponseWriter, _ *http.Request) {
+		hash := sha256Hex(apkBytes)
+		if tamper {
+			hash = strings.Repeat("f", 64)
+		}
+		fmt.Fprintf(w, "%s  tessera-android.apk\n", hash)
+	})
+
+	mgr := updater.NewManager(updater.Config{
+		Repo:           "guptap504/tessera",
+		APIBaseURL:     base,
+		CurrentVersion: "v0.2.0",
+		GOOS:           "android",
+		GOARCH:         "arm64",
+		HTTPClient:     &http.Client{Transport: handlerTransport{h: mux}},
+	})
+
+	if !mgr.Status().IsAndroidAPK {
+		t.Fatal("expected IsAndroidAPK=true on GOOS=android")
+	}
+
+	destAPK := filepath.Join(t.TempDir(), "updates", "tessera-update.apk")
+
+	// 1. Tampered checksum must fail closed without leaving an APK file behind
+	if _, err := mgr.DownloadVerifiedAPK(context.Background(), destAPK); err == nil {
+		t.Fatal("expected checksum mismatch error on tampered APK")
+	}
+	if _, err := os.Stat(destAPK); !os.IsNotExist(err) {
+		t.Fatal("expected no APK file written when SHA-256 verification fails")
+	}
+
+	// 2. Valid SHA-256 checksum writes verified APK ready for Android PackageInstaller
+	tamper = false
+	ver, err := mgr.DownloadVerifiedAPK(context.Background(), destAPK)
+	if err != nil || ver != "v0.3.0" {
+		t.Fatalf("expected verified v0.3.0 APK download, got ver=%q err=%v", ver, err)
+	}
+	gotBytes, err := os.ReadFile(destAPK)
+	if err != nil || !bytes.Equal(gotBytes, apkBytes) {
+		t.Fatalf("expected verified APK bytes on disk, err=%v", err)
+	}
+}

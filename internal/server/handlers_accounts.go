@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"html"
 	"net"
 	"net/http"
 	"net/url"
@@ -43,15 +44,15 @@ func (s *Server) defaultRedirectURI(r *http.Request) string {
 	return fmt.Sprintf("http://localhost:%s/api/oauth/google/callback", port)
 }
 
-func (s *Server) resolveOAuthCredentials(ctx context.Context, r *http.Request) (*resolvedOAuth, error) {
-	cfg, err := s.store.GetOAuthConfig(ctx)
+func (ws *userWorkspace) resolveOAuthCredentials(ctx context.Context, r *http.Request) (*resolvedOAuth, error) {
+	cfg, err := ws.store.GetOAuthConfig(ctx)
 	if err == nil {
-		cid, err1 := s.vault.Open(cfg.ClientIDEnc)
-		csec, err2 := s.vault.Open(cfg.ClientSecretEnc)
+		cid, err1 := ws.vault.Open(cfg.ClientIDEnc)
+		csec, err2 := ws.vault.Open(cfg.ClientSecretEnc)
 		if err1 == nil && err2 == nil && cid != "" && csec != "" {
 			redirect := cfg.RedirectURI
 			if redirect == "" {
-				redirect = s.defaultRedirectURI(r)
+				redirect = ws.srv.defaultRedirectURI(r)
 			}
 			scope := cfg.ScopeMode
 			if scope == "" {
@@ -69,11 +70,11 @@ func (s *Server) resolveOAuthCredentials(ctx context.Context, r *http.Request) (
 		return nil, err
 	}
 
-	if s.hasBuiltinOAuth() {
+	if ws.srv.hasBuiltinOAuth() {
 		return &resolvedOAuth{
-			ClientID:     strings.TrimSpace(s.cfg.BuiltinOAuthClientID),
-			ClientSecret: strings.TrimSpace(s.cfg.BuiltinOAuthClientSecret),
-			RedirectURI:  s.defaultRedirectURI(r),
+			ClientID:     strings.TrimSpace(ws.srv.cfg.BuiltinOAuthClientID),
+			ClientSecret: strings.TrimSpace(ws.srv.cfg.BuiltinOAuthClientSecret),
+			RedirectURI:  ws.srv.defaultRedirectURI(r),
 			ScopeMode:    "drive_metadata",
 			Source:       "builtin",
 		}, nil
@@ -82,10 +83,11 @@ func (s *Server) resolveOAuthCredentials(ctx context.Context, r *http.Request) (
 }
 
 func (s *Server) handleGetOAuthConfig(w http.ResponseWriter, r *http.Request) {
+	ws := s.workspaceFromCtx(r.Context())
 	defaultRedirect := s.defaultRedirectURI(r)
 	hasBuiltin := s.hasBuiltinOAuth()
 
-	cfg, err := s.store.GetOAuthConfig(r.Context())
+	cfg, err := ws.store.GetOAuthConfig(r.Context())
 	if errors.Is(err, store.ErrNotFound) {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"configured":         hasBuiltin,
@@ -104,7 +106,7 @@ func (s *Server) handleGetOAuthConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	clientID, _ := s.vault.Open(cfg.ClientIDEnc)
+	clientID, _ := ws.vault.Open(cfg.ClientIDEnc)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"configured":         (clientID != "" && cfg.ClientSecretEnc != "") || hasBuiltin,
 		"hasBuiltin":         hasBuiltin,
@@ -118,15 +120,17 @@ func (s *Server) handleGetOAuthConfig(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleResetOAuthConfig(w http.ResponseWriter, r *http.Request) {
-	if err := s.store.DeleteOAuthConfig(r.Context()); err != nil {
+	ws := s.workspaceFromCtx(r.Context())
+	if err := ws.store.DeleteOAuthConfig(r.Context()); err != nil {
 		writeErr(w, http.StatusInternalServerError, "DB_ERROR", "Failed to clear custom OAuth override.")
 		return
 	}
-	_ = s.store.LogActivity(r.Context(), "OAUTH_RESET", "Reverted OAuth configuration to built-in credentials", "")
+	_ = ws.store.LogActivity(r.Context(), "OAUTH_RESET", "Reverted OAuth configuration to built-in credentials", "")
 	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "usingBuiltin": s.hasBuiltinOAuth()})
 }
 
 func (s *Server) handleSaveOAuthConfig(w http.ResponseWriter, r *http.Request) {
+	ws := s.workspaceFromCtx(r.Context())
 	var req struct {
 		ClientID     string `json:"clientId"`
 		ClientSecret string `json:"clientSecret"`
@@ -162,13 +166,13 @@ func (s *Server) handleSaveOAuthConfig(w http.ResponseWriter, r *http.Request) {
 
 	var secretEnc string
 	if trimmedSecret := strings.TrimSpace(req.ClientSecret); trimmedSecret != "" {
-		secretEnc, err = s.vault.Seal(trimmedSecret)
+		secretEnc, err = ws.vault.Seal(trimmedSecret)
 		if err != nil {
 			writeErr(w, http.StatusInternalServerError, "CRYPTO_ERROR", "Failed to encrypt Client Secret.")
 			return
 		}
 	} else {
-		existing, err := s.store.GetOAuthConfig(r.Context())
+		existing, err := ws.store.GetOAuthConfig(r.Context())
 		if err != nil || existing.ClientSecretEnc == "" {
 			writeErr(w, http.StatusBadRequest, "CLIENT_SECRET_REQUIRED", "Google OAuth Client Secret is required for initial setup.")
 			return
@@ -176,13 +180,13 @@ func (s *Server) handleSaveOAuthConfig(w http.ResponseWriter, r *http.Request) {
 		secretEnc = existing.ClientSecretEnc
 	}
 
-	clientIDEnc, err := s.vault.Seal(clientID)
+	clientIDEnc, err := ws.vault.Seal(clientID)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "CRYPTO_ERROR", "Failed to encrypt Client ID.")
 		return
 	}
 
-	err = s.store.SaveOAuthConfig(r.Context(), store.OAuthConfig{
+	err = ws.store.SaveOAuthConfig(r.Context(), store.OAuthConfig{
 		ClientIDEnc:     clientIDEnc,
 		ClientSecretEnc: secretEnc,
 		RedirectURI:     redirectURI,
@@ -193,12 +197,13 @@ func (s *Server) handleSaveOAuthConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	_ = s.store.LogActivity(r.Context(), "OAUTH_CONFIGURED", fmt.Sprintf("Updated Google OAuth config (scope: %s)", scopeMode), "")
+	_ = ws.store.LogActivity(r.Context(), "OAUTH_CONFIGURED", fmt.Sprintf("Updated Google OAuth config (scope: %s)", scopeMode), "")
 	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "redirectUri": redirectURI, "scopeMode": scopeMode})
 }
 
 func (s *Server) handleGoogleStart(w http.ResponseWriter, r *http.Request) {
-	resolved, err := s.resolveOAuthCredentials(r.Context(), r)
+	ws := s.workspaceFromCtx(r.Context())
+	resolved, err := ws.resolveOAuthCredentials(r.Context(), r)
 	if errors.Is(err, store.ErrNotFound) {
 		writeErr(w, http.StatusPreconditionRequired, "OAUTH_NOT_CONFIGURED", "Google OAuth credentials are not configured.")
 		return
@@ -208,19 +213,21 @@ func (s *Server) handleGoogleStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	rawState, err := crypto.RandomToken(32)
+	nonceState, err := crypto.RandomToken(32)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "CRYPTO_ERROR", "Failed to generate OAuth state.")
 		return
 	}
+	fullState := ws.userID + "." + nonceState
+
 	verifier, err := crypto.RandomToken(32)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "CRYPTO_ERROR", "Failed to generate PKCE verifier.")
 		return
 	}
 
-	err = s.store.CreateOAuthState(r.Context(), store.OAuthState{
-		StateHash:    crypto.HashToken(rawState),
+	err = ws.store.CreateOAuthState(r.Context(), store.OAuthState{
+		StateHash:    crypto.HashToken(fullState),
 		CodeVerifier: verifier,
 		RedirectURI:  resolved.RedirectURI,
 		ScopeMode:    resolved.ScopeMode,
@@ -231,7 +238,7 @@ func (s *Server) handleGoogleStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	authURL := s.drive.BuildAuthURL(resolved.ClientID, resolved.RedirectURI, rawState, crypto.PKCEChallenge(verifier), resolved.ScopeMode)
+	authURL := s.drive.BuildAuthURL(resolved.ClientID, resolved.RedirectURI, fullState, crypto.PKCEChallenge(verifier), resolved.ScopeMode)
 	writeJSON(w, http.StatusOK, map[string]string{
 		"authUrl":     authURL,
 		"redirectUri": resolved.RedirectURI,
@@ -239,7 +246,16 @@ func (s *Server) handleGoogleStart(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleGoogleCallback(w http.ResponseWriter, r *http.Request) {
+	// On Android, Google OAuth runs in Chrome Custom Tabs (to comply with Google's secure-browser policy)
+	// and redirects to 127.0.0.1/localhost. Bounce the unconsumed callback back into Tessera's WebView via
+	// the app's custom URI scheme so PKCE + HttpOnly session cookies stay inside the app's WebView cookie jar.
+	if s.cfg.AndroidLoopbackBridge && !strings.Contains(r.UserAgent(), "TesseraAndroid/") {
+		s.writeAndroidOAuthBouncePage(w, r)
+		return
+	}
+
 	if oauthErr := r.URL.Query().Get("error"); oauthErr != "" {
+		s.clearGoogleLoginCookie(w, r)
 		http.Redirect(w, r, "/?oauth=error&reason="+url.QueryEscape(oauthErr), http.StatusFound)
 		return
 	}
@@ -250,7 +266,38 @@ func (s *Server) handleGoogleCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	acc, err := s.completeGoogleOAuthExchange(r.Context(), code, state)
+	// 1-Click App Login flow ("login.<nonce>"): authenticates user, provisions/opens their isolated
+	// per-user SQLite DB, and auto-connects their primary Google Drive in one step.
+	if strings.HasPrefix(state, "login.") {
+		_, acc, _, retryConsentURL, err := s.completeGoogleLoginFlow(w, r, code, state)
+		if err != nil {
+			s.clearGoogleLoginCookie(w, r)
+			http.Redirect(w, r, "/?oauth=error&reason="+url.QueryEscape(err.Error()), http.StatusFound)
+			return
+		}
+		if retryConsentURL != "" {
+			http.Redirect(w, r, retryConsentURL, http.StatusFound)
+			return
+		}
+		http.Redirect(w, r, "/?oauth=connected&email="+url.QueryEscape(acc.Email), http.StatusFound)
+		return
+	}
+
+	// Secondary Drive linking flow ("<userID>.<nonce>"): adds another Google Drive into an already-signed-in user's vault.
+	stateUserID, _, ok := parseUserScopedToken(state)
+	if !ok {
+		http.Redirect(w, r, "/?oauth=error&reason=invalid_state", http.StatusFound)
+		return
+	}
+
+	// Verify active browser session matches the user who started this OAuth flow (prevents cross-user linking CSRF)
+	sessWS, _, sessErr := s.currentSession(r)
+	if sessErr != nil || sessWS == nil || sessWS.userID != stateUserID {
+		http.Redirect(w, r, "/?oauth=error&reason=session_mismatch", http.StatusFound)
+		return
+	}
+
+	acc, err := sessWS.completeGoogleOAuthExchange(r.Context(), code, state)
 	if err != nil {
 		http.Redirect(w, r, "/?oauth=error&reason="+url.QueryEscape(err.Error()), http.StatusFound)
 		return
@@ -258,9 +305,70 @@ func (s *Server) handleGoogleCallback(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/?oauth=connected&email="+url.QueryEscape(acc.Email), http.StatusFound)
 }
 
+func (s *Server) writeAndroidOAuthBouncePage(w http.ResponseWriter, r *http.Request) {
+	q := url.Values{}
+	for _, key := range []string{"code", "state", "error"} {
+		if val := strings.TrimSpace(r.URL.Query().Get(key)); val != "" {
+			q.Set(key, val)
+		}
+	}
+	rawQuery := q.Encode()
+	deepLink := "tessera://oauth-callback"
+	intentLink := "intent://oauth-callback#Intent;scheme=tessera;package=io.tessera.drive;end"
+	if rawQuery != "" {
+		deepLink += "?" + rawQuery
+		intentLink = "intent://oauth-callback?" + rawQuery + "#Intent;scheme=tessera;package=io.tessera.drive;end"
+	}
+
+	nonce, err := crypto.RandomToken(16)
+	if err != nil {
+		nonce = "tessera"
+	}
+
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set(
+		"Content-Security-Policy",
+		fmt.Sprintf("default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-%s'", nonce),
+	)
+	w.WriteHeader(http.StatusOK)
+
+	escapedDeep := html.EscapeString(deepLink)
+	escapedIntent := html.EscapeString(intentLink)
+	jsDeepJSON := strings.ReplaceAll(deepLink, `\`, `\\`)
+	jsDeepJSON = strings.ReplaceAll(jsDeepJSON, `"`, `\"`)
+	jsDeepJSON = strings.ReplaceAll(jsDeepJSON, `<`, `\u003c`)
+
+	_, _ = fmt.Fprintf(w, `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="refresh" content="0;url=%s">
+<title>Returning to Tessera…</title>
+<style>
+  body { margin:0; min-height:100dvh; display:flex; align-items:center; justify-content:center; background:#0e110f; color:#f2ede2; font-family:system-ui,-apple-system,sans-serif; padding:24px; text-align:center; }
+  .card { max-width:340px; padding:24px; border-radius:14px; background:#171c19; border:1px solid rgba(242,237,226,0.16); }
+  h1 { font-size:18px; margin:0 0 10px; }
+  p { font-size:14px; color:#b7b2a6; margin:0 0 18px; line-height:1.45; }
+  a { display:inline-block; padding:11px 20px; border-radius:9px; background:#e06d53; color:#fff; text-decoration:none; font-weight:700; font-size:14.5px; }
+</style>
+</head>
+<body>
+  <div class="card">
+    <h1>Returning to Tessera…</h1>
+    <p>Tap below if the Tessera app does not open automatically.</p>
+    <a href="%s">Open Tessera</a>
+  </div>
+  <script nonce="%s">window.location.replace("%s");</script>
+</body>
+</html>`, escapedDeep, escapedIntent, nonce, jsDeepJSON)
+}
+
 // handleGoogleManualExchange lets a remote Tailscale user paste the redirected callback URL
 // when using a http://localhost:8480 OAuth redirect URI from a separate device on the tailnet.
 func (s *Server) handleGoogleManualExchange(w http.ResponseWriter, r *http.Request) {
+	ws := s.workspaceFromCtx(r.Context())
 	var req struct {
 		CallbackURL string `json:"callbackUrl"`
 	}
@@ -279,8 +387,13 @@ func (s *Server) handleGoogleManualExchange(w http.ResponseWriter, r *http.Reque
 		writeErr(w, http.StatusBadRequest, "MISSING_OAUTH_PARAMS", "Callback URL is missing code or state parameters.")
 		return
 	}
+	stateUserID, _, ok := parseUserScopedToken(state)
+	if !ok || stateUserID != ws.userID {
+		writeErr(w, http.StatusForbidden, "OAUTH_USER_MISMATCH", "This OAuth callback URL does not belong to your account.")
+		return
+	}
 
-	acc, err := s.completeGoogleOAuthExchange(r.Context(), code, state)
+	acc, err := ws.completeGoogleOAuthExchange(r.Context(), code, state)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, "OAUTH_EXCHANGE_FAILED", err.Error())
 		return
@@ -288,42 +401,42 @@ func (s *Server) handleGoogleManualExchange(w http.ResponseWriter, r *http.Reque
 	writeJSON(w, http.StatusOK, map[string]any{"account": acc})
 }
 
-func (s *Server) completeGoogleOAuthExchange(ctx context.Context, code, rawState string) (*store.DriveAccount, error) {
-	st, err := s.store.ConsumeOAuthState(ctx, crypto.HashToken(rawState), time.Now().UTC())
+func (ws *userWorkspace) completeGoogleOAuthExchange(ctx context.Context, code, rawState string) (*store.DriveAccount, error) {
+	st, err := ws.store.ConsumeOAuthState(ctx, crypto.HashToken(rawState), time.Now().UTC())
 	if err != nil {
 		return nil, errors.New("OAuth state expired or already used; start connection again")
 	}
 
-	resolved, err := s.resolveOAuthCredentials(ctx, nil)
+	resolved, err := ws.resolveOAuthCredentials(ctx, nil)
 	if err != nil {
 		return nil, errors.New("Google OAuth configuration missing")
 	}
 	clientID := resolved.ClientID
 	clientSecret := resolved.ClientSecret
 
-	tok, err := s.drive.ExchangeCode(ctx, clientID, clientSecret, st.RedirectURI, code, st.CodeVerifier)
+	tok, err := ws.srv.drive.ExchangeCode(ctx, clientID, clientSecret, st.RedirectURI, code, st.CodeVerifier)
 	if err != nil {
 		return nil, err
 	}
 
-	profile, err := s.drive.FetchUserInfo(ctx, tok.AccessToken)
+	profile, err := ws.srv.drive.FetchUserInfo(ctx, tok.AccessToken)
 	if err != nil {
 		return nil, err
 	}
 
-	accessEnc, err := s.vault.Seal(tok.AccessToken)
+	accessEnc, err := ws.vault.Seal(tok.AccessToken)
 	if err != nil {
 		return nil, err
 	}
 	var refreshEnc string
 	if tok.RefreshToken != "" {
-		refreshEnc, err = s.vault.Seal(tok.RefreshToken)
+		refreshEnc, err = ws.vault.Seal(tok.RefreshToken)
 		if err != nil {
 			return nil, err
 		}
 	}
 
-	acc, err := s.store.UpsertDriveAccount(ctx, store.DriveAccountInput{
+	acc, err := ws.store.UpsertDriveAccount(ctx, store.DriveAccountInput{
 		GoogleAccountID: profile.ID,
 		Email:           profile.Email,
 		DisplayName:     profile.Name,
@@ -337,31 +450,31 @@ func (s *Server) completeGoogleOAuthExchange(ctx context.Context, code, rawState
 		return nil, err
 	}
 	if acc.RefreshTokenEnc == "" {
-		_ = s.store.DeleteDriveAccount(ctx, acc.ID)
+		_ = ws.store.DeleteDriveAccount(ctx, acc.ID)
 		return nil, errors.New("Google did not issue a refresh token; revoke previous app access at myaccount.google.com/permissions and retry")
 	}
 
-	_ = s.index.RefreshMetadata(ctx, s.store)
-	_ = s.store.LogActivity(ctx, "DRIVE_CONNECTED", fmt.Sprintf("Connected Google Drive %s (%s)", acc.Alias, acc.Email), acc.Email)
+	_ = ws.index.RefreshMetadata(ctx, ws.store)
+	_ = ws.store.LogActivity(ctx, "DRIVE_CONNECTED", fmt.Sprintf("Connected Google Drive %s (%s)", acc.Alias, acc.Email), acc.Email)
 
-	// Start quota + metadata tree crawl asynchronously in the background so OAuth callback redirects immediately.
-	s.startAccountSync(acc.ID)
+	// Start quota + metadata tree crawl asynchronously inside this user's isolated SQLite workspace.
+	ws.startAccountSync(acc.ID)
 
 	enriched := *acc
-	s.enrichAccount(&enriched)
+	ws.enrichAccount(&enriched)
 	return &enriched, nil
 }
 
-func (s *Server) enrichAccount(acc *store.DriveAccount) {
+func (ws *userWorkspace) enrichAccount(acc *store.DriveAccount) {
 	if acc == nil {
 		return
 	}
-	files, bytes, _ := s.index.AccountStats(acc.ID)
+	files, bytes, _ := ws.index.AccountStats(acc.ID)
 	acc.ManagedFiles = files
 	acc.ManagedBytes = bytes
 
-	s.syncMu.Lock()
-	if st, ok := s.syncStates[acc.ID]; ok && st != nil {
+	ws.syncMu.Lock()
+	if st, ok := ws.syncStates[acc.ID]; ok && st != nil {
 		acc.Syncing = true
 		acc.SyncStage = st.stage
 		acc.SyncItemsFound = st.itemsFound
@@ -373,13 +486,13 @@ func (s *Server) enrichAccount(acc *store.DriveAccount) {
 		acc.SyncItemsFound = 0
 		acc.SyncStartedAt = nil
 	}
-	s.syncMu.Unlock()
+	ws.syncMu.Unlock()
 }
 
-func (s *Server) enrichAccounts(accounts []store.DriveAccount) int {
+func (ws *userWorkspace) enrichAccounts(accounts []store.DriveAccount) int {
 	syncingCount := 0
 	for i := range accounts {
-		s.enrichAccount(&accounts[i])
+		ws.enrichAccount(&accounts[i])
 		if accounts[i].Syncing {
 			syncingCount++
 		}
@@ -387,9 +500,9 @@ func (s *Server) enrichAccounts(accounts []store.DriveAccount) int {
 	return syncingCount
 }
 
-func (s *Server) setSyncProgress(accountID, stage string, itemsFound int) {
-	s.syncMu.Lock()
-	if st, ok := s.syncStates[accountID]; ok && st != nil {
+func (ws *userWorkspace) setSyncProgress(accountID, stage string, itemsFound int) {
+	ws.syncMu.Lock()
+	if st, ok := ws.syncStates[accountID]; ok && st != nil {
 		if stage != "" {
 			st.stage = stage
 		}
@@ -397,18 +510,18 @@ func (s *Server) setSyncProgress(accountID, stage string, itemsFound int) {
 			st.itemsFound = itemsFound
 		}
 	}
-	s.syncMu.Unlock()
+	ws.syncMu.Unlock()
 }
 
-func (s *Server) startAccountSync(accountID string) <-chan struct{} {
-	s.syncMu.Lock()
-	if existing, ok := s.syncStates[accountID]; ok && existing != nil {
+func (ws *userWorkspace) startAccountSync(accountID string) <-chan struct{} {
+	ws.syncMu.Lock()
+	if existing, ok := ws.syncStates[accountID]; ok && existing != nil {
 		ch := existing.done
-		s.syncMu.Unlock()
+		ws.syncMu.Unlock()
 		return ch
 	}
 
-	syncCtx, cancel := context.WithCancel(context.Background())
+	syncCtx, cancel := context.WithCancel(ws.wsCtx)
 	done := make(chan struct{})
 	st := &accountSyncState{
 		stage:     "Checking storage space…",
@@ -416,39 +529,39 @@ func (s *Server) startAccountSync(accountID string) <-chan struct{} {
 		cancel:    cancel,
 		done:      done,
 	}
-	s.syncStates[accountID] = st
-	s.syncMu.Unlock()
+	ws.syncStates[accountID] = st
+	ws.syncMu.Unlock()
 
 	go func() {
 		defer func() {
 			cancel()
-			s.syncMu.Lock()
-			if cur := s.syncStates[accountID]; cur == st {
-				delete(s.syncStates, accountID)
+			ws.syncMu.Lock()
+			if cur := ws.syncStates[accountID]; cur == st {
+				delete(ws.syncStates, accountID)
 			}
-			s.syncMu.Unlock()
+			ws.syncMu.Unlock()
 			close(done)
 		}()
 
-		err := s.syncAccountQuotaAndFiles(syncCtx, accountID, true)
+		err := ws.syncAccountQuotaAndFiles(syncCtx, accountID, true)
 		if err != nil {
-			if !errors.Is(err, context.Canceled) {
-				_ = s.store.UpdateDriveAccountError(context.Background(), accountID, err.Error())
+			if !errors.Is(err, context.Canceled) && ws.wsCtx.Err() == nil {
+				_ = ws.store.UpdateDriveAccountError(ws.wsCtx, accountID, err.Error())
 			}
 			return
 		}
-		if acc, gErr := s.store.GetDriveAccount(context.Background(), accountID); gErr == nil {
-			_ = s.store.LogActivity(context.Background(), "DRIVE_SYNCED", "Synced quota and Google Drive metadata tree", acc.Email)
+		if acc, gErr := ws.store.GetDriveAccount(ws.wsCtx, accountID); gErr == nil {
+			_ = ws.store.LogActivity(ws.wsCtx, "DRIVE_SYNCED", "Synced quota and Google Drive metadata tree", acc.Email)
 		}
 	}()
 
 	return done
 }
 
-func (s *Server) cancelAccountSync(accountID string) {
-	s.syncMu.Lock()
-	st := s.syncStates[accountID]
-	s.syncMu.Unlock()
+func (ws *userWorkspace) cancelAccountSync(accountID string) {
+	ws.syncMu.Lock()
+	st := ws.syncStates[accountID]
+	ws.syncMu.Unlock()
 	if st == nil {
 		return
 	}
@@ -459,34 +572,34 @@ func (s *Server) cancelAccountSync(accountID string) {
 	}
 }
 
-func (s *Server) ensureAccountRootFolder(ctx context.Context, accountID, accessToken string) (string, error) {
-	acc, err := s.store.GetDriveAccount(ctx, accountID)
+func (ws *userWorkspace) ensureAccountRootFolder(ctx context.Context, accountID, accessToken string) (string, error) {
+	acc, err := ws.store.GetDriveAccount(ctx, accountID)
 	if err != nil {
 		return "", err
 	}
 	if acc.RootFolderID != "" {
 		return acc.RootFolderID, nil
 	}
-	rootID, err := s.drive.EnsureFolder(ctx, accessToken, gdrive.RootFolderName, "root")
+	rootID, err := ws.srv.drive.EnsureFolder(ctx, accessToken, gdrive.RootFolderName, "root")
 	if err != nil {
 		return "", err
 	}
-	_ = s.store.UpdateDriveAccountRootFolder(ctx, accountID, rootID)
+	_ = ws.store.UpdateDriveAccountRootFolder(ctx, accountID, rootID)
 	return rootID, nil
 }
 
-func (s *Server) syncAccountQuotaAndFiles(ctx context.Context, accountID string, syncFiles bool) error {
-	s.setSyncProgress(accountID, "Checking storage space…", 0)
-	accessToken, acc, err := s.getValidAccessToken(ctx, accountID)
+func (ws *userWorkspace) syncAccountQuotaAndFiles(ctx context.Context, accountID string, syncFiles bool) error {
+	ws.setSyncProgress(accountID, "Checking storage space…", 0)
+	accessToken, acc, err := ws.getValidAccessToken(ctx, accountID)
 	if err != nil {
 		return err
 	}
-	quota, err := s.drive.FetchQuota(ctx, accessToken)
+	quota, err := ws.srv.drive.FetchQuota(ctx, accessToken)
 	if err != nil {
-		_ = s.store.UpdateDriveAccountError(ctx, accountID, err.Error())
+		_ = ws.store.UpdateDriveAccountError(ctx, accountID, err.Error())
 		return err
 	}
-	if err := s.store.UpdateDriveAccountQuota(ctx, accountID, quota.TotalBytes, quota.UsedBytes, quota.TrashBytes, time.Now().UTC()); err != nil {
+	if err := ws.store.UpdateDriveAccountQuota(ctx, accountID, quota.TotalBytes, quota.UsedBytes, quota.TrashBytes, time.Now().UTC()); err != nil {
 		return err
 	}
 
@@ -494,16 +607,16 @@ func (s *Server) syncAccountQuotaAndFiles(ctx context.Context, accountID string,
 		return nil
 	}
 
-	s.setSyncProgress(accountID, "Preparing Drive folders…", 0)
-	rootID, err := s.ensureAccountRootFolder(ctx, accountID, accessToken)
+	ws.setSyncProgress(accountID, "Preparing Drive folders…", 0)
+	rootID, err := ws.ensureAccountRootFolder(ctx, accountID, accessToken)
 	if err != nil {
 		return err
 	}
 
 	// Legacy narrow tokens ("drive_file") can only see Tessera's own app folder until reconnected
 	if acc.ScopeMode == "drive_file" {
-		folders, _ := s.store.ListRawFolders(ctx)
-		mappings, _ := s.store.ListAllFolderMappings(ctx)
+		folders, _ := ws.store.ListRawFolders(ctx)
+		mappings, _ := ws.store.ListAllFolderMappings(ctx)
 		parentIDs := []string{rootID}
 		driveToLocalFolder := map[string]string{}
 		validFolders := make(map[string]bool, len(folders))
@@ -517,8 +630,8 @@ func (s *Server) syncAccountQuotaAndFiles(ctx context.Context, accountID string,
 			}
 		}
 
-		s.setSyncProgress(accountID, "Scanning app files…", 0)
-		remoteFiles, err := s.drive.ListFilesInParents(ctx, accessToken, parentIDs)
+		ws.setSyncProgress(accountID, "Scanning app files…", 0)
+		remoteFiles, err := ws.srv.drive.ListFilesInParents(ctx, accessToken, parentIDs)
 		if err != nil {
 			return err
 		}
@@ -547,32 +660,74 @@ func (s *Server) syncAccountQuotaAndFiles(ctx context.Context, accountID string,
 				Origin:      "tessera",
 			})
 		}
-		if err := s.store.BatchUpsertFiles(ctx, batch, 5000, nil); err != nil {
+		if err := ws.store.BatchUpsertFiles(ctx, batch, 5000, nil); err != nil {
 			return err
 		}
-		_, _ = s.store.ReconcileAccountSyncedFiles(ctx, acc.ID, seen)
-		s.setSyncProgress(accountID, "Updating search index…", len(remoteFiles))
-		_ = s.index.Rebuild(ctx, s.store)
+		_, _ = ws.store.ReconcileAccountSyncedFiles(ctx, acc.ID, seen)
+		ws.setSyncProgress(accountID, "Updating search index…", len(remoteFiles))
+		_ = ws.index.Rebuild(ctx, ws.store)
+		ws.scheduleCloudVaultPush()
 		return nil
 	}
 
+	// Incremental Delta Sync ("changes.list"): 1 lightweight API call instead of re-crawling unchanged files!
+	if acc.ChangesPageToken != "" {
+		ws.setSyncProgress(accountID, "Checking incremental Google Drive changes…", 0)
+		changes, newPageToken, tokenInvalid, deltaErr := ws.srv.drive.ListDriveChanges(
+			ctx,
+			accessToken,
+			acc.ChangesPageToken,
+			func(found int) {
+				ws.setSyncProgress(accountID, fmt.Sprintf("Fetching Drive changes… (%d)", found), found)
+			},
+		)
+		if deltaErr != nil && !tokenInvalid {
+			return deltaErr
+		}
+		if deltaErr == nil && newPageToken != "" {
+			if len(changes) == 0 {
+				if newPageToken != acc.ChangesPageToken {
+					_ = ws.store.UpdateDriveAccountChangesToken(ctx, acc.ID, newPageToken)
+				}
+				return nil
+			}
+			appliedCleanly, applyErr := ws.applyDriveChangesBatch(ctx, acc, accessToken, rootID, changes)
+			if applyErr != nil {
+				return applyErr
+			}
+			if appliedCleanly {
+				_ = ws.store.UpdateDriveAccountChangesToken(ctx, acc.ID, newPageToken)
+				ws.setSyncProgress(accountID, "Updating search index…", len(changes))
+				if err := ws.index.Rebuild(ctx, ws.store); err != nil {
+					return err
+				}
+				ws.scheduleCloudVaultPush()
+				return nil
+			}
+		}
+		// If tokenInvalid or an unmapped ancestor chain requires full topology reconciliation, fall through to full scan
+	}
+
+	// Capture incremental changes cursor BEFORE full scan so concurrent Drive edits during scan are replayed next tick
+	startPageToken, _ := ws.srv.drive.FetchChangesStartPageToken(ctx, accessToken)
+
 	// Full metadata-only Drive tree crawl ("drive_metadata" or "drive_full") — zero file bytes downloaded!
-	s.setSyncProgress(accountID, "Scanning Google Drive…", 0)
-	myDriveRootID, _ := s.drive.FetchMyDriveRootID(ctx, accessToken)
-	remoteFolders, remoteFiles, err := s.drive.ListOwnedDriveTreeProgress(ctx, accessToken, func(foldersFound, filesFound int) {
+	ws.setSyncProgress(accountID, "Scanning Google Drive…", 0)
+	myDriveRootID, _ := ws.srv.drive.FetchMyDriveRootID(ctx, accessToken)
+	remoteFolders, remoteFiles, err := ws.srv.drive.ListOwnedDriveTreeProgress(ctx, accessToken, func(foldersFound, filesFound int) {
 		tot := foldersFound + filesFound
-		s.setSyncProgress(accountID, fmt.Sprintf("Scanning Google Drive… (%d items found)", tot), tot)
+		ws.setSyncProgress(accountID, fmt.Sprintf("Scanning Google Drive… (%d items found)", tot), tot)
 	})
 	if err != nil {
 		return err
 	}
 
 	totalItems := len(remoteFolders) + len(remoteFiles)
-	s.setSyncProgress(accountID, fmt.Sprintf("Organizing %d folders…", len(remoteFolders)), totalItems)
+	ws.setSyncProgress(accountID, fmt.Sprintf("Organizing %d folders…", len(remoteFolders)), totalItems)
 
 	// Preload existing local folders & Drive mappings so mapped folders resolve in O(1) RAM with zero SQL round-trips
-	existingFolders, _ := s.store.ListRawFolders(ctx)
-	existingMappings, _ := s.store.ListAllFolderMappings(ctx)
+	existingFolders, _ := ws.store.ListRawFolders(ctx)
+	existingMappings, _ := ws.store.ListAllFolderMappings(ctx)
 	localFolderExists := make(map[string]bool, len(existingFolders))
 	folderByParentAndName := make(map[string]string, len(existingFolders))
 	for _, fo := range existingFolders {
@@ -644,7 +799,7 @@ func (s *Server) syncAccountQuotaAndFiles(ctx context.Context, accountID string,
 				v := localParentID
 				parentPtr = &v
 			}
-			fo, err := s.store.CreateFolder(ctx, parentPtr, rf.Name, acc.Color)
+			fo, err := ws.store.CreateFolder(ctx, parentPtr, rf.Name, acc.Color)
 			if err != nil {
 				return ""
 			}
@@ -652,7 +807,7 @@ func (s *Server) syncAccountQuotaAndFiles(ctx context.Context, accountID string,
 			localFolderExists[localID] = true
 			folderByParentAndName[lookupKey] = localID
 		}
-		_ = s.store.SetFolderDriveMapping(ctx, localID, acc.ID, rf.ID)
+		_ = ws.store.SetFolderDriveMapping(ctx, localID, acc.ID, rf.ID)
 		mappedDriveToLocal[rf.ID] = localID
 		driveToLocalFolder[rf.ID] = localID
 		if fromTesseraRoot {
@@ -702,7 +857,7 @@ func (s *Server) syncAccountQuotaAndFiles(ctx context.Context, accountID string,
 			}
 		}
 	}
-	_ = s.store.ReconcileAccountFolderMappings(ctx, acc.ID, activeDriveFolderIDs)
+	_ = ws.store.ReconcileAccountFolderMappings(ctx, acc.ID, activeDriveFolderIDs)
 
 	seenFiles := make(map[string]bool, len(remoteFiles))
 	batchInputs := make([]store.FileInput, 0, len(remoteFiles))
@@ -743,33 +898,223 @@ func (s *Server) syncAccountQuotaAndFiles(ctx context.Context, accountID string,
 	}
 
 	if len(batchInputs) > 0 {
-		s.setSyncProgress(accountID, fmt.Sprintf("Indexing %d files…", len(batchInputs)), totalItems)
-		if err := s.store.BatchUpsertFiles(ctx, batchInputs, 5000, func(done, total int) {
-			s.setSyncProgress(accountID, fmt.Sprintf("Indexing files… (%d / %d)", done, total), totalItems)
+		ws.setSyncProgress(accountID, fmt.Sprintf("Indexing %d files…", len(batchInputs)), totalItems)
+		if err := ws.store.BatchUpsertFiles(ctx, batchInputs, 5000, func(done, total int) {
+			ws.setSyncProgress(accountID, fmt.Sprintf("Indexing files… (%d / %d)", done, total), totalItems)
 		}); err != nil {
 			return err
 		}
 	}
 
-	_, _ = s.store.ReconcileAccountSyncedFiles(ctx, acc.ID, seenFiles)
-	s.setSyncProgress(accountID, "Building fast search index…", totalItems)
-	return s.index.Rebuild(ctx, s.store)
+	_, _ = ws.store.ReconcileAccountSyncedFiles(ctx, acc.ID, seenFiles)
+	if startPageToken != "" {
+		_ = ws.store.UpdateDriveAccountChangesToken(ctx, acc.ID, startPageToken)
+	}
+	ws.setSyncProgress(accountID, "Building fast search index…", totalItems)
+	if err := ws.index.Rebuild(ctx, ws.store); err != nil {
+		return err
+	}
+	ws.scheduleCloudVaultPush()
+	return nil
+}
+
+// applyDriveChangesBatch applies a chronological changes.list delta batch directly to SQLite.
+// Returns appliedCleanly=false if a newly created/moved item references an unknown unmapped parent folder,
+// signaling the caller to self-heal via a full tree scan.
+func (ws *userWorkspace) applyDriveChangesBatch(
+	ctx context.Context,
+	acc *store.DriveAccount,
+	accessToken string,
+	rootID string,
+	changes []gdrive.DriveChange,
+) (bool, error) {
+	// Keep only the latest state per Drive FileID in chronological order
+	latestIdx := make(map[string]int, len(changes))
+	for i, ch := range changes {
+		if ch.FileID != "" {
+			latestIdx[ch.FileID] = i
+		}
+	}
+	deduped := make([]gdrive.DriveChange, 0, len(latestIdx))
+	for i, ch := range changes {
+		if ch.FileID != "" && latestIdx[ch.FileID] == i {
+			deduped = append(deduped, ch)
+		}
+	}
+
+	myDriveRootID, _ := ws.srv.drive.FetchMyDriveRootID(ctx, accessToken)
+
+	existingFolders, _ := ws.store.ListRawFolders(ctx)
+	existingMappings, _ := ws.store.ListAllFolderMappings(ctx)
+	localFolderExists := make(map[string]bool, len(existingFolders))
+	for _, fo := range existingFolders {
+		localFolderExists[fo.ID] = true
+	}
+
+	driveToLocalFolder := map[string]string{
+		rootID: "",
+	}
+	if myDriveRootID != "" {
+		driveToLocalFolder[myDriveRootID] = ""
+	}
+	tesseraManagedDriveFolders := map[string]bool{
+		rootID: true,
+	}
+	for _, m := range existingMappings {
+		if m.AccountID == acc.ID && localFolderExists[m.FolderID] {
+			driveToLocalFolder[m.DriveFolderID] = m.FolderID
+		}
+	}
+
+	var activeFolderChanges []gdrive.DriveChange
+	var activeFileChanges []gdrive.DriveChange
+
+	for _, ch := range deduped {
+		if ch.FileID == rootID {
+			continue
+		}
+		if ch.Removed || !ch.HasFileMeta || !ch.OwnedByMe {
+			_ = ws.store.DeleteFileByDriveID(ctx, acc.ID, ch.FileID)
+			_ = ws.store.DeleteDriveFolderMapping(ctx, acc.ID, ch.FileID)
+			delete(driveToLocalFolder, ch.FileID)
+			continue
+		}
+		if ch.IsFolder {
+			if ch.Trashed {
+				_ = ws.store.DeleteDriveFolderMapping(ctx, acc.ID, ch.FileID)
+				delete(driveToLocalFolder, ch.FileID)
+			} else {
+				activeFolderChanges = append(activeFolderChanges, ch)
+			}
+			continue
+		}
+		if ch.Trashed {
+			_ = ws.store.SetFileTrashedByDriveID(ctx, acc.ID, ch.FileID, true)
+		} else {
+			activeFileChanges = append(activeFileChanges, ch)
+		}
+	}
+
+	// Resolve active folder creates/renames/moves top-down
+	unresolvedFolders := activeFolderChanges
+	for len(unresolvedFolders) > 0 {
+		progressed := false
+		var stillPending []gdrive.DriveChange
+		for _, fc := range unresolvedFolders {
+			localParentID := ""
+			parentKnown := len(fc.Parents) == 0
+			fromTesseraRoot := false
+			for _, pid := range fc.Parents {
+				if lp, ok := driveToLocalFolder[pid]; ok {
+					localParentID = lp
+					parentKnown = true
+					if tesseraManagedDriveFolders[pid] {
+						fromTesseraRoot = true
+					}
+					break
+				}
+			}
+			if !parentKnown {
+				stillPending = append(stillPending, fc)
+				continue
+			}
+
+			var parentPtr *string
+			if localParentID != "" {
+				v := localParentID
+				parentPtr = &v
+			}
+
+			if existingLocalID, alreadyMapped := driveToLocalFolder[fc.FileID]; alreadyMapped && existingLocalID != "" {
+				nameCopy := fc.Name
+				_, _ = ws.store.UpdateFolder(ctx, existingLocalID, &nameCopy, nil, true, parentPtr)
+			} else {
+				fo, err := ws.store.FindOrCreateFolderByName(ctx, parentPtr, fc.Name, acc.Color)
+				if err != nil {
+					return false, err
+				}
+				_ = ws.store.SetFolderDriveMapping(ctx, fo.ID, acc.ID, fc.FileID)
+				driveToLocalFolder[fc.FileID] = fo.ID
+			}
+			if fromTesseraRoot {
+				tesseraManagedDriveFolders[fc.FileID] = true
+			}
+			progressed = true
+		}
+		if !progressed {
+			// Unmapped ancestor folder exists outside our current mapping graph -> trigger clean full rescan
+			return false, nil
+		}
+		unresolvedFolders = stillPending
+	}
+
+	// Apply active file creates/renames/moves/restores
+	if len(activeFileChanges) > 0 {
+		batch := make([]store.FileInput, 0, len(activeFileChanges))
+		for _, fc := range activeFileChanges {
+			var folderPtr *string
+			origin := "existing"
+			parentKnown := len(fc.Parents) == 0
+			for _, pid := range fc.Parents {
+				if tesseraManagedDriveFolders[pid] && acc.ScopeMode != "drive_full" {
+					origin = "tessera"
+				}
+				if localID, ok := driveToLocalFolder[pid]; ok {
+					parentKnown = true
+					if localID != "" {
+						v := localID
+						folderPtr = &v
+					}
+					break
+				}
+			}
+			if !parentKnown {
+				return false, nil
+			}
+			if acc.ScopeMode == "drive_full" {
+				origin = "tessera"
+			}
+			var createdPtr *time.Time
+			if !fc.CreatedAt.IsZero() {
+				t := fc.CreatedAt
+				createdPtr = &t
+			}
+			batch = append(batch, store.FileInput{
+				AccountID:   acc.ID,
+				FolderID:    folderPtr,
+				DriveFileID: fc.FileID,
+				Name:        fc.Name,
+				MimeType:    fc.MimeType,
+				SizeBytes:   fc.SizeBytes,
+				Checksum:    fc.MD5Checksum,
+				WebViewLink: fc.WebViewLink,
+				Origin:      origin,
+				CreatedAt:   createdPtr,
+			})
+		}
+		if err := ws.store.BatchUpsertFiles(ctx, batch, 5000, nil); err != nil {
+			return false, err
+		}
+	}
+
+	return true, nil
 }
 
 func (s *Server) handleListAccounts(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
-	accounts, err := s.store.ListDriveAccounts(ctx)
+	ws := s.workspaceFromCtx(ctx)
+	accounts, err := ws.store.ListDriveAccounts(ctx)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "DB_ERROR", "Failed to load Drive accounts.")
 		return
 	}
-	policy, err := s.store.GetRoutingPolicy(ctx)
+	policy, err := ws.store.GetRoutingPolicy(ctx)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "DB_ERROR", "Failed to load routing policy.")
 		return
 	}
 
-	syncingCount := s.enrichAccounts(accounts)
+	syncingCount := ws.enrichAccounts(accounts)
 
 	var totalBytes, usedBytes, availableBytes, managedBytes int64
 	var managedFiles int
@@ -806,6 +1151,7 @@ func (s *Server) handleListAccounts(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleUpdateAccount(w http.ResponseWriter, r *http.Request) {
+	ws := s.workspaceFromCtx(r.Context())
 	id := r.PathValue("id")
 	var req struct {
 		Alias string `json:"alias"`
@@ -826,7 +1172,7 @@ func (s *Server) handleUpdateAccount(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	acc, err := s.store.UpdateDriveAccountMeta(r.Context(), id, alias, color)
+	acc, err := ws.store.UpdateDriveAccountMeta(r.Context(), id, alias, color)
 	if errors.Is(err, store.ErrNotFound) {
 		writeErr(w, http.StatusNotFound, "NOT_FOUND", "Drive account not found.")
 		return
@@ -835,14 +1181,16 @@ func (s *Server) handleUpdateAccount(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "DB_ERROR", "Failed to update Drive account.")
 		return
 	}
-	_ = s.index.RefreshMetadata(r.Context(), s.store)
-	s.enrichAccount(acc)
+	_ = ws.index.RefreshMetadata(r.Context(), ws.store)
+	ws.scheduleCloudVaultPush()
+	ws.enrichAccount(acc)
 	writeJSON(w, http.StatusOK, map[string]any{"account": acc})
 }
 
 func (s *Server) handleSyncAccount(w http.ResponseWriter, r *http.Request) {
+	ws := s.workspaceFromCtx(r.Context())
 	id := r.PathValue("id")
-	acc, err := s.store.GetDriveAccount(r.Context(), id)
+	acc, err := ws.store.GetDriveAccount(r.Context(), id)
 	if errors.Is(err, store.ErrNotFound) {
 		writeErr(w, http.StatusNotFound, "NOT_FOUND", "Drive account not found.")
 		return
@@ -852,26 +1200,30 @@ func (s *Server) handleSyncAccount(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	done := s.startAccountSync(id)
+	done := ws.startAccountSync(id)
 	if r.URL.Query().Get("wait") == "1" {
 		select {
 		case <-done:
 		case <-r.Context().Done():
 			return
 		}
-		acc, _ = s.store.GetDriveAccount(r.Context(), id)
+		acc, _ = ws.store.GetDriveAccount(r.Context(), id)
 		if acc != nil && acc.LastError != "" {
 			writeErr(w, http.StatusBadGateway, "DRIVE_SYNC_FAILED", acc.LastError)
 			return
 		}
 	}
 
-	s.enrichAccount(acc)
+	ws.enrichAccount(acc)
 	writeJSON(w, http.StatusOK, map[string]any{"account": acc})
 }
 
 func (s *Server) handleSyncAllAccounts(w http.ResponseWriter, r *http.Request) {
-	accounts, err := s.store.ListDriveAccounts(r.Context())
+	ws := s.workspaceFromCtx(r.Context())
+	// Pull any fresher cross-device vault snapshot from primary Google Drive appDataFolder before syncing
+	_, _ = ws.PullCloudVaultSnapshot(r.Context(), "")
+
+	accounts, err := ws.store.ListDriveAccounts(r.Context())
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "DB_ERROR", "Failed to list accounts.")
 		return
@@ -879,7 +1231,7 @@ func (s *Server) handleSyncAllAccounts(w http.ResponseWriter, r *http.Request) {
 	wait := r.URL.Query().Get("wait") == "1"
 	chans := make([]<-chan struct{}, 0, len(accounts))
 	for _, acc := range accounts {
-		chans = append(chans, s.startAccountSync(acc.ID))
+		chans = append(chans, ws.startAccountSync(acc.ID))
 	}
 	if wait {
 		for _, ch := range chans {
@@ -891,8 +1243,8 @@ func (s *Server) handleSyncAllAccounts(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	updated, _ := s.store.ListDriveAccounts(r.Context())
-	s.enrichAccounts(updated)
+	updated, _ := ws.store.ListDriveAccounts(r.Context())
+	ws.enrichAccounts(updated)
 	var errs []string
 	if wait {
 		for _, acc := range updated {
@@ -908,8 +1260,9 @@ func (s *Server) handleSyncAllAccounts(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleDisconnectAccount(w http.ResponseWriter, r *http.Request) {
+	ws := s.workspaceFromCtx(r.Context())
 	id := r.PathValue("id")
-	acc, err := s.store.GetDriveAccount(r.Context(), id)
+	acc, err := ws.store.GetDriveAccount(r.Context(), id)
 	if errors.Is(err, store.ErrNotFound) {
 		writeErr(w, http.StatusNotFound, "NOT_FOUND", "Drive account not found.")
 		return
@@ -920,27 +1273,29 @@ func (s *Server) handleDisconnectAccount(w http.ResponseWriter, r *http.Request)
 	}
 
 	// Stop any in-progress background sync before removing account rows
-	s.cancelAccountSync(id)
+	ws.cancelAccountSync(id)
 
 	// Best-effort OAuth token revocation with Google before deleting local secrets
 	revokeCtx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 	defer cancel()
-	if refreshTok, err := s.vault.Open(acc.RefreshTokenEnc); err == nil && refreshTok != "" {
+	if refreshTok, err := ws.vault.Open(acc.RefreshTokenEnc); err == nil && refreshTok != "" {
 		_ = s.drive.RevokeToken(revokeCtx, refreshTok)
-	} else if accessTok, err := s.vault.Open(acc.AccessTokenEnc); err == nil && accessTok != "" {
+	} else if accessTok, err := ws.vault.Open(acc.AccessTokenEnc); err == nil && accessTok != "" {
 		_ = s.drive.RevokeToken(revokeCtx, accessTok)
 	}
 
-	if err := s.store.DeleteDriveAccount(r.Context(), id); err != nil {
+	if err := ws.store.DeleteDriveAccount(r.Context(), id); err != nil {
 		writeErr(w, http.StatusInternalServerError, "DB_ERROR", "Failed to remove Drive account.")
 		return
 	}
-	_ = s.index.RefreshMetadata(r.Context(), s.store)
-	_ = s.store.LogActivity(r.Context(), "DRIVE_DISCONNECTED", fmt.Sprintf("Disconnected and revoked tokens for %s", acc.Email), acc.Email)
+	_ = ws.index.RefreshMetadata(r.Context(), ws.store)
+	_ = ws.store.LogActivity(r.Context(), "DRIVE_DISCONNECTED", fmt.Sprintf("Disconnected and revoked tokens for %s", acc.Email), acc.Email)
+	ws.scheduleCloudVaultPush()
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
 
 func (s *Server) handleSaveRoutingPolicy(w http.ResponseWriter, r *http.Request) {
+	ws := s.workspaceFromCtx(r.Context())
 	var req struct {
 		Mode              string   `json:"mode"`
 		OrderedAccountIDs []string `json:"orderedAccountIds"`
@@ -956,11 +1311,12 @@ func (s *Server) handleSaveRoutingPolicy(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	policy, err := s.store.SaveRoutingPolicy(r.Context(), req.Mode, req.OrderedAccountIDs)
+	policy, err := ws.store.SaveRoutingPolicy(r.Context(), req.Mode, req.OrderedAccountIDs)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "DB_ERROR", "Failed to save routing policy.")
 		return
 	}
-	_ = s.store.LogActivity(r.Context(), "ROUTING_UPDATED", "Set smart upload routing to "+req.Mode, "")
+	_ = ws.store.LogActivity(r.Context(), "ROUTING_UPDATED", "Set smart upload routing to "+req.Mode, "")
+	ws.scheduleCloudVaultPush()
 	writeJSON(w, http.StatusOK, map[string]any{"routingPolicy": policy})
 }

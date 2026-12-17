@@ -3,6 +3,7 @@ package crypto
 import (
 	"crypto/aes"
 	"crypto/cipher"
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -24,9 +25,11 @@ const (
 	argonKeyLen  uint32 = 32
 )
 
-// Vault manages AES-256-GCM secret encryption using an auto-generated 0600 master key.
+// Vault manages AES-256-GCM secret encryption using an auto-generated 0600 master key
+// and supports deriving cryptographically isolated per-user sub-vaults.
 type Vault struct {
-	aead cipher.AEAD
+	rawKey [32]byte
+	aead   cipher.AEAD
 }
 
 // LoadOrCreateVault loads a master key from envKey (if non-empty) or keyFilePath.
@@ -70,6 +73,18 @@ func LoadOrCreateVault(keyFilePath, envKey string) (*Vault, error) {
 		}
 	}
 
+	return newVaultFromRawKey(rawKey)
+}
+
+// NewVaultFromRawKey constructs an AES-256-GCM Vault directly from a 32-byte key.
+func NewVaultFromRawKey(rawKey []byte) (*Vault, error) {
+	return newVaultFromRawKey(rawKey)
+}
+
+func newVaultFromRawKey(rawKey []byte) (*Vault, error) {
+	if len(rawKey) != 32 {
+		return nil, errors.New("vault key must be exactly 32 bytes")
+	}
 	block, err := aes.NewCipher(rawKey)
 	if err != nil {
 		return nil, fmt.Errorf("init aes cipher: %w", err)
@@ -78,7 +93,24 @@ func LoadOrCreateVault(keyFilePath, envKey string) (*Vault, error) {
 	if err != nil {
 		return nil, fmt.Errorf("init aes-gcm: %w", err)
 	}
-	return &Vault{aead: aead}, nil
+	var v Vault
+	copy(v.rawKey[:], rawKey)
+	v.aead = aead
+	return &v, nil
+}
+
+// DeriveUserVault derives a domain-separated 256-bit AES-GCM sub-vault scoped exclusively
+// to a single user ID so ciphertexts from one user's SQLite DB cannot be decrypted by another's.
+func (v *Vault) DeriveUserVault(userID string) (*Vault, error) {
+	trimmed := strings.TrimSpace(userID)
+	if trimmed == "" {
+		return nil, errors.New("userID is required to derive user vault")
+	}
+	mac := hmac.New(sha256.New, v.rawKey[:])
+	_, _ = mac.Write([]byte("tessera-user-vault-v1:"))
+	_, _ = mac.Write([]byte(trimmed))
+	derived := mac.Sum(nil)
+	return newVaultFromRawKey(derived)
 }
 
 // Seal encrypts plaintext with AES-256-GCM and a fresh 96-bit random nonce.
@@ -110,6 +142,33 @@ func (v *Vault) Open(payload string) (string, error) {
 		return "", errors.New("decrypt failed: authentication tag mismatch")
 	}
 	return string(plain), nil
+}
+
+// SealBytes encrypts binary data with AES-256-GCM, prepending a fresh 96-bit random nonce.
+func (v *Vault) SealBytes(plain []byte) ([]byte, error) {
+	nonceSize := v.aead.NonceSize()
+	nonce := make([]byte, nonceSize)
+	if _, err := rand.Read(nonce); err != nil {
+		return nil, fmt.Errorf("generate nonce: %w", err)
+	}
+	out := make([]byte, nonceSize, nonceSize+len(plain)+v.aead.Overhead())
+	copy(out, nonce)
+	return v.aead.Seal(out, nonce, plain, nil), nil
+}
+
+// OpenBytes decrypts and authenticates a binary payload produced by SealBytes.
+func (v *Vault) OpenBytes(sealed []byte) ([]byte, error) {
+	nonceSize := v.aead.NonceSize()
+	if len(sealed) < nonceSize+v.aead.Overhead() {
+		return nil, errors.New("encrypted payload too short")
+	}
+	nonce := sealed[:nonceSize]
+	ciphertext := sealed[nonceSize:]
+	plain, err := v.aead.Open(nil, nonce, ciphertext, nil)
+	if err != nil {
+		return nil, errors.New("decrypt binary payload failed: authentication tag mismatch")
+	}
+	return plain, nil
 }
 
 // HashPassword hashes a plaintext password with Argon2id.
