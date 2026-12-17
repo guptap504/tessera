@@ -335,6 +335,9 @@ func (s *Server) writeAndroidOAuthBouncePage(w http.ResponseWriter, r *http.Requ
 
 	escapedDeep := html.EscapeString(deepLink)
 	escapedIntent := html.EscapeString(intentLink)
+	jsIntentJSON := strings.ReplaceAll(intentLink, `\`, `\\`)
+	jsIntentJSON = strings.ReplaceAll(jsIntentJSON, `"`, `\"`)
+	jsIntentJSON = strings.ReplaceAll(jsIntentJSON, `<`, `\u003c`)
 	jsDeepJSON := strings.ReplaceAll(deepLink, `\`, `\\`)
 	jsDeepJSON = strings.ReplaceAll(jsDeepJSON, `"`, `\"`)
 	jsDeepJSON = strings.ReplaceAll(jsDeepJSON, `<`, `\u003c`)
@@ -344,14 +347,14 @@ func (s *Server) writeAndroidOAuthBouncePage(w http.ResponseWriter, r *http.Requ
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<meta http-equiv="refresh" content="0;url=%s">
+<meta http-equiv="refresh" content="1;url=%s">
 <title>Returning to Tessera…</title>
 <style>
   body { margin:0; min-height:100dvh; display:flex; align-items:center; justify-content:center; background:#0e110f; color:#f2ede2; font-family:system-ui,-apple-system,sans-serif; padding:24px; text-align:center; }
   .card { max-width:340px; padding:24px; border-radius:14px; background:#171c19; border:1px solid rgba(242,237,226,0.16); }
   h1 { font-size:18px; margin:0 0 10px; }
   p { font-size:14px; color:#b7b2a6; margin:0 0 18px; line-height:1.45; }
-  a { display:inline-block; padding:11px 20px; border-radius:9px; background:#e06d53; color:#fff; text-decoration:none; font-weight:700; font-size:14.5px; }
+  a { display:inline-block; padding:11px 20px; border-radius:9px; background:#e06d53; color:#14100e; text-decoration:none; font-weight:700; font-size:14.5px; }
 </style>
 </head>
 <body>
@@ -360,9 +363,18 @@ func (s *Server) writeAndroidOAuthBouncePage(w http.ResponseWriter, r *http.Requ
     <p>Tap below if the Tessera app does not open automatically.</p>
     <a href="%s">Open Tessera</a>
   </div>
-  <script nonce="%s">window.location.replace("%s");</script>
+  <script nonce="%s">
+    (function () {
+      var ua = navigator.userAgent || "";
+      if (/Chrome\//i.test(ua)) {
+        window.location.replace("%s");
+      } else {
+        window.location.replace("%s");
+      }
+    })();
+  </script>
 </body>
-</html>`, escapedDeep, escapedIntent, nonce, jsDeepJSON)
+</html>`, escapedDeep, escapedIntent, nonce, jsIntentJSON, jsDeepJSON)
 }
 
 // handleGoogleManualExchange lets a remote Tailscale user paste the redirected callback URL
@@ -454,7 +466,7 @@ func (ws *userWorkspace) completeGoogleOAuthExchange(ctx context.Context, code, 
 		return nil, errors.New("Google did not issue a refresh token; revoke previous app access at myaccount.google.com/permissions and retry")
 	}
 
-	_ = ws.index.RefreshMetadata(ctx, ws.store)
+	ws.index.RefreshMetadataNonBlocking(ctx, ws.store)
 	_ = ws.store.LogActivity(ctx, "DRIVE_CONNECTED", fmt.Sprintf("Connected Google Drive %s (%s)", acc.Alias, acc.Email), acc.Email)
 
 	// Start quota + metadata tree crawl asynchronously inside this user's isolated SQLite workspace.
@@ -498,6 +510,13 @@ func (ws *userWorkspace) enrichAccounts(accounts []store.DriveAccount) int {
 		}
 	}
 	return syncingCount
+}
+
+func (ws *userWorkspace) hasActiveSync() bool {
+	ws.syncMu.Lock()
+	active := len(ws.syncStates) > 0
+	ws.syncMu.Unlock()
+	return active
 }
 
 func (ws *userWorkspace) setSyncProgress(accountID, stage string, itemsFound int) {
@@ -725,18 +744,14 @@ func (ws *userWorkspace) syncAccountQuotaAndFiles(ctx context.Context, accountID
 	totalItems := len(remoteFolders) + len(remoteFiles)
 	ws.setSyncProgress(accountID, fmt.Sprintf("Organizing %d folders…", len(remoteFolders)), totalItems)
 
-	// Preload existing local folders & Drive mappings so mapped folders resolve in O(1) RAM with zero SQL round-trips
+	// Preload existing local folders & Drive mappings so already-mapped folders resolve in O(1) RAM,
+	// and create/map any newly discovered folders in cooperative BFS level batches so concurrent OAuth
+	// callbacks and parallel multi-account Drive syncs interleave without SQLite write starvation.
 	existingFolders, _ := ws.store.ListRawFolders(ctx)
 	existingMappings, _ := ws.store.ListAllFolderMappings(ctx)
 	localFolderExists := make(map[string]bool, len(existingFolders))
-	folderByParentAndName := make(map[string]string, len(existingFolders))
 	for _, fo := range existingFolders {
 		localFolderExists[fo.ID] = true
-		pid := ""
-		if fo.ParentID != nil {
-			pid = *fo.ParentID
-		}
-		folderByParentAndName[pid+"\x00"+strings.ToLower(fo.Name)] = fo.ID
 	}
 	mappedDriveToLocal := make(map[string]string, len(existingMappings))
 	for _, m := range existingMappings {
@@ -775,86 +790,108 @@ func (ws *userWorkspace) syncAccountQuotaAndFiles(ctx context.Context, accountID
 		}
 	}
 
-	// Top-down BFS from My Drive root & Tessera app folder so nested folder trees reconstruct cleanly
-	queue := []string{rootID}
-	if myDriveRootID != "" && myDriveRootID != rootID {
-		queue = append([]string{myDriveRootID}, queue...)
-	}
 	visited := map[string]bool{}
 
-	ensureLocalForRemote := func(rf gdrive.RemoteFolder, localParentID string, fromTesseraRoot bool) string {
-		if existingLocalID, ok := mappedDriveToLocal[rf.ID]; ok && existingLocalID != "" {
-			driveToLocalFolder[rf.ID] = existingLocalID
-			if fromTesseraRoot {
-				tesseraManagedDriveFolders[rf.ID] = true
-			}
-			return existingLocalID
-		}
+	syncBFSFrontiers := func(initialParents []string) error {
+		frontier := initialParents
+		for len(frontier) > 0 {
+			var nextFrontier []string
+			var levelSpecs []store.SyncedFolderSpec
+			var pendingIDs []string
 
-		lookupKey := localParentID + "\x00" + strings.ToLower(rf.Name)
-		localID, existsByName := folderByParentAndName[lookupKey]
-		if !existsByName {
-			var parentPtr *string
-			if localParentID != "" {
-				v := localParentID
-				parentPtr = &v
+			for _, currDriveParent := range frontier {
+				localParent := driveToLocalFolder[currDriveParent]
+				isTesseraBranch := tesseraManagedDriveFolders[currDriveParent]
+
+				for _, child := range childrenByParent[currDriveParent] {
+					if visited[child.ID] {
+						continue
+					}
+					visited[child.ID] = true
+					if isTesseraBranch {
+						tesseraManagedDriveFolders[child.ID] = true
+					}
+					if existingLocalID, ok := mappedDriveToLocal[child.ID]; ok && existingLocalID != "" {
+						driveToLocalFolder[child.ID] = existingLocalID
+						nextFrontier = append(nextFrontier, child.ID)
+						continue
+					}
+					levelSpecs = append(levelSpecs, store.SyncedFolderSpec{
+						DriveFolderID: child.ID,
+						LocalParentID: localParent,
+						Name:          child.Name,
+						Color:         acc.Color,
+					})
+					pendingIDs = append(pendingIDs, child.ID)
+				}
 			}
-			fo, err := ws.store.CreateFolder(ctx, parentPtr, rf.Name, acc.Color)
-			if err != nil {
-				return ""
+
+			if len(levelSpecs) > 0 {
+				resolved, bErr := ws.store.BatchEnsureSyncedFoldersLevel(ctx, acc.ID, levelSpecs, 200)
+				if bErr != nil {
+					return bErr
+				}
+				for _, cid := range pendingIDs {
+					if localID := resolved[cid]; localID != "" {
+						mappedDriveToLocal[cid] = localID
+						driveToLocalFolder[cid] = localID
+						nextFrontier = append(nextFrontier, cid)
+					}
+				}
 			}
-			localID = fo.ID
-			localFolderExists[localID] = true
-			folderByParentAndName[lookupKey] = localID
+
+			frontier = nextFrontier
 		}
-		_ = ws.store.SetFolderDriveMapping(ctx, localID, acc.ID, rf.ID)
-		mappedDriveToLocal[rf.ID] = localID
-		driveToLocalFolder[rf.ID] = localID
-		if fromTesseraRoot {
-			tesseraManagedDriveFolders[rf.ID] = true
-		}
-		return localID
+		return nil
 	}
 
-	for len(queue) > 0 {
-		currDriveParent := queue[0]
-		queue = queue[1:]
-		localParent := driveToLocalFolder[currDriveParent]
-		isTesseraBranch := tesseraManagedDriveFolders[currDriveParent]
-
-		for _, child := range childrenByParent[currDriveParent] {
-			if visited[child.ID] {
-				continue
-			}
-			visited[child.ID] = true
-			if ensureLocalForRemote(child, localParent, isTesseraBranch) != "" {
-				queue = append(queue, child.ID)
-			}
-		}
+	// 1. Top-down BFS from My Drive root, Tessera app folder, and parentless items
+	rootSeeds := []string{rootID, ""}
+	if myDriveRootID != "" && myDriveRootID != rootID {
+		rootSeeds = append([]string{myDriveRootID}, rootSeeds...)
+	}
+	if err := syncBFSFrontiers(rootSeeds); err != nil {
+		return err
 	}
 
-	// Attach any remaining owned folders (whose parent lies outside My Drive root) to Unified Root
+	// 2. Attach any remaining owned folders (whose parent lies outside My Drive root) to Unified Root
+	var orphanSpecs []store.SyncedFolderSpec
+	var orphanPendingIDs []string
+	var orphanFrontier []string
 	for _, rf := range allRemoteFolders {
 		if visited[rf.ID] {
 			continue
 		}
 		visited[rf.ID] = true
-		if ensureLocalForRemote(rf, "", false) != "" {
-			subQueue := []string{rf.ID}
-			for len(subQueue) > 0 {
-				curr := subQueue[0]
-				subQueue = subQueue[1:]
-				lp := driveToLocalFolder[curr]
-				for _, child := range childrenByParent[curr] {
-					if visited[child.ID] {
-						continue
-					}
-					visited[child.ID] = true
-					if ensureLocalForRemote(child, lp, false) != "" {
-						subQueue = append(subQueue, child.ID)
-					}
-				}
+		if existingLocalID, ok := mappedDriveToLocal[rf.ID]; ok && existingLocalID != "" {
+			driveToLocalFolder[rf.ID] = existingLocalID
+			orphanFrontier = append(orphanFrontier, rf.ID)
+			continue
+		}
+		orphanSpecs = append(orphanSpecs, store.SyncedFolderSpec{
+			DriveFolderID: rf.ID,
+			LocalParentID: "",
+			Name:          rf.Name,
+			Color:         acc.Color,
+		})
+		orphanPendingIDs = append(orphanPendingIDs, rf.ID)
+	}
+	if len(orphanSpecs) > 0 {
+		resolved, bErr := ws.store.BatchEnsureSyncedFoldersLevel(ctx, acc.ID, orphanSpecs, 200)
+		if bErr != nil {
+			return bErr
+		}
+		for _, cid := range orphanPendingIDs {
+			if localID := resolved[cid]; localID != "" {
+				mappedDriveToLocal[cid] = localID
+				driveToLocalFolder[cid] = localID
+				orphanFrontier = append(orphanFrontier, cid)
 			}
+		}
+	}
+	if len(orphanFrontier) > 0 {
+		if err := syncBFSFrontiers(orphanFrontier); err != nil {
+			return err
 		}
 	}
 	_ = ws.store.ReconcileAccountFolderMappings(ctx, acc.ID, activeDriveFolderIDs)
@@ -899,7 +936,7 @@ func (ws *userWorkspace) syncAccountQuotaAndFiles(ctx context.Context, accountID
 
 	if len(batchInputs) > 0 {
 		ws.setSyncProgress(accountID, fmt.Sprintf("Indexing %d files…", len(batchInputs)), totalItems)
-		if err := ws.store.BatchUpsertFiles(ctx, batchInputs, 5000, func(done, total int) {
+		if err := ws.store.BatchUpsertFiles(ctx, batchInputs, 500, func(done, total int) {
 			ws.setSyncProgress(accountID, fmt.Sprintf("Indexing files… (%d / %d)", done, total), totalItems)
 		}); err != nil {
 			return err

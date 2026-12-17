@@ -268,6 +268,7 @@ class MainActivity : ComponentActivity() {
         } else {
             "${localBaseUrl()}/api/oauth/google/callback"
         }
+        wv.stopLoading()
         wv.loadUrl(target)
     }
 

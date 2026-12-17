@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"runtime"
 	"strings"
 	"time"
 
@@ -241,7 +242,7 @@ func parseTime(raw string) time.Time {
 
 func (s *Store) HasOwner(ctx context.Context) (bool, error) {
 	var count int
-	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM owners`).Scan(&count); err != nil {
+	if err := s.readHandle().QueryRowContext(ctx, `SELECT COUNT(*) FROM owners`).Scan(&count); err != nil {
 		return false, err
 	}
 	return count > 0, nil
@@ -251,7 +252,7 @@ func (s *Store) GetOwner(ctx context.Context) (*Owner, error) {
 	var o Owner
 	var created string
 	var adminInt int
-	err := s.db.QueryRowContext(ctx, `SELECT username, password_hash, google_account_id, is_admin, created_at FROM owners WHERE id = 1`).
+	err := s.readHandle().QueryRowContext(ctx, `SELECT username, password_hash, google_account_id, is_admin, created_at FROM owners WHERE id = 1`).
 		Scan(&o.Username, &o.PasswordHash, &o.GoogleAccountID, &adminInt, &created)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
@@ -318,7 +319,7 @@ func (s *Store) CreateSession(ctx context.Context, sess Session) error {
 func (s *Store) GetValidSessionByTokenHash(ctx context.Context, tokenHash string, now time.Time) (*Session, error) {
 	var sess Session
 	var expStr, createdStr string
-	err := s.db.QueryRowContext(ctx,
+	err := s.readHandle().QueryRowContext(ctx,
 		`SELECT id, token_hash, csrf_token, ip_address, user_agent, expires_at, created_at
 		 FROM sessions WHERE token_hash = ?`,
 		tokenHash,
@@ -353,7 +354,7 @@ func (s *Store) PruneExpiredSessions(ctx context.Context, now time.Time) error {
 func (s *Store) GetOAuthConfig(ctx context.Context) (*OAuthConfig, error) {
 	var cfg OAuthConfig
 	var updated string
-	err := s.db.QueryRowContext(ctx,
+	err := s.readHandle().QueryRowContext(ctx,
 		`SELECT client_id_enc, client_secret_enc, redirect_uri, scope_mode, updated_at FROM oauth_config WHERE id = 1`,
 	).Scan(&cfg.ClientIDEnc, &cfg.ClientSecretEnc, &cfg.RedirectURI, &cfg.ScopeMode, &updated)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -542,7 +543,7 @@ func scanDriveAccount(scanner interface{ Scan(dest ...any) error }) (DriveAccoun
 }
 
 func (s *Store) GetDriveAccount(ctx context.Context, id string) (*DriveAccount, error) {
-	row := s.db.QueryRowContext(ctx, selectAccountSQL+` WHERE a.id = ?`, id)
+	row := s.readHandle().QueryRowContext(ctx, selectAccountSQL+` WHERE a.id = ?`, id)
 	acc, err := scanDriveAccount(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
@@ -554,7 +555,7 @@ func (s *Store) GetDriveAccount(ctx context.Context, id string) (*DriveAccount, 
 }
 
 func (s *Store) GetDriveAccountByGoogleID(ctx context.Context, googleAccountID string) (*DriveAccount, error) {
-	row := s.db.QueryRowContext(ctx, selectAccountSQL+` WHERE a.google_account_id = ?`, strings.TrimSpace(googleAccountID))
+	row := s.readHandle().QueryRowContext(ctx, selectAccountSQL+` WHERE a.google_account_id = ?`, strings.TrimSpace(googleAccountID))
 	acc, err := scanDriveAccount(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
@@ -566,7 +567,7 @@ func (s *Store) GetDriveAccountByGoogleID(ctx context.Context, googleAccountID s
 }
 
 func (s *Store) ListDriveAccounts(ctx context.Context) ([]DriveAccount, error) {
-	rows, err := s.db.QueryContext(ctx, selectAccountSQL+` ORDER BY a.sort_priority ASC, a.created_at ASC`)
+	rows, err := s.readHandle().QueryContext(ctx, selectAccountSQL+` ORDER BY a.sort_priority ASC, a.created_at ASC`)
 	if err != nil {
 		return nil, err
 	}
@@ -648,7 +649,7 @@ func (s *Store) DeleteDriveAccount(ctx context.Context, id string) error {
 
 func (s *Store) GetRoutingPolicy(ctx context.Context) (RoutingPolicy, error) {
 	var p RoutingPolicy
-	err := s.db.QueryRowContext(ctx, `SELECT mode, rr_cursor FROM routing_policy WHERE id = 1`).
+	err := s.readHandle().QueryRowContext(ctx, `SELECT mode, rr_cursor FROM routing_policy WHERE id = 1`).
 		Scan(&p.Mode, &p.RoundRobinCursor)
 	if errors.Is(err, sql.ErrNoRows) {
 		return RoutingPolicy{Mode: "most_available", RoundRobinCursor: 0}, nil
@@ -731,7 +732,7 @@ func (s *Store) GetFolder(ctx context.Context, id string) (*Folder, error) {
 	var f Folder
 	var parent, driveFID, accIDsCSV, colorsCSV sql.NullString
 	var created, updated string
-	err := s.db.QueryRowContext(ctx,
+	err := s.readHandle().QueryRowContext(ctx,
 		`SELECT fo.id, fo.parent_id, fo.name, fo.color, fo.created_at, fo.updated_at,
 		        (SELECT COUNT(*) FROM files fi WHERE fi.folder_id = fo.id AND fi.trashed = 0) AS file_count,
 		        (SELECT m0.drive_folder_id FROM folder_drive_mappings m0 WHERE m0.folder_id = fo.id LIMIT 1) AS drive_fid,
@@ -785,12 +786,12 @@ func (s *Store) FindOrCreateFolderByName(ctx context.Context, parentID *string, 
 	var existingID string
 	var err error
 	if parentID == nil || *parentID == "" {
-		err = s.db.QueryRowContext(ctx,
+		err = s.readHandle().QueryRowContext(ctx,
 			`SELECT id FROM folders WHERE parent_id IS NULL AND name = ? COLLATE NOCASE LIMIT 1`,
 			name,
 		).Scan(&existingID)
 	} else {
-		err = s.db.QueryRowContext(ctx,
+		err = s.readHandle().QueryRowContext(ctx,
 			`SELECT id FROM folders WHERE parent_id = ? AND name = ? COLLATE NOCASE LIMIT 1`,
 			*parentID, name,
 		).Scan(&existingID)
@@ -859,7 +860,7 @@ func (s *Store) ListFoldersFiltered(ctx context.Context, parentID *string, all b
 	}
 	query += ` ORDER BY fo.name COLLATE NOCASE ASC`
 
-	rows, err := s.db.QueryContext(ctx, query, args...)
+	rows, err := s.readHandle().QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -1011,7 +1012,7 @@ func (s *Store) DeleteFolder(ctx context.Context, id string) error {
 
 func (s *Store) GetFolderDriveMapping(ctx context.Context, folderID, accountID string) (string, error) {
 	var driveFolderID string
-	err := s.db.QueryRowContext(ctx,
+	err := s.readHandle().QueryRowContext(ctx,
 		`SELECT drive_folder_id FROM folder_drive_mappings WHERE folder_id = ? AND account_id = ? LIMIT 1`,
 		folderID, accountID,
 	).Scan(&driveFolderID)
@@ -1023,7 +1024,7 @@ func (s *Store) GetFolderDriveMapping(ctx context.Context, folderID, accountID s
 
 func (s *Store) GetLocalFolderByDriveID(ctx context.Context, accountID, driveFolderID string) (string, error) {
 	var folderID string
-	err := s.db.QueryRowContext(ctx,
+	err := s.readHandle().QueryRowContext(ctx,
 		`SELECT folder_id FROM folder_drive_mappings WHERE account_id = ? AND drive_folder_id = ?`,
 		accountID, driveFolderID,
 	).Scan(&folderID)
@@ -1042,8 +1043,137 @@ func (s *Store) SetFolderDriveMapping(ctx context.Context, folderID, accountID, 
 	return err
 }
 
+type SyncedFolderSpec struct {
+	DriveFolderID string
+	LocalParentID string
+	Name          string
+	Color         string
+}
+
+// BatchEnsureSyncedFoldersLevel atomically resolves or creates local unified folders and Drive folder mappings
+// for one BFS depth level in short cooperative chunks, allowing concurrent multi-account Drive syncs and
+// live OAuth callbacks to interleave smoothly without write-lock starvation.
+func (s *Store) BatchEnsureSyncedFoldersLevel(
+	ctx context.Context,
+	accountID string,
+	specs []SyncedFolderSpec,
+	chunkSize int,
+) (map[string]string, error) {
+	out := make(map[string]string, len(specs))
+	if len(specs) == 0 {
+		return out, nil
+	}
+	if chunkSize <= 0 || chunkSize > 500 {
+		chunkSize = 200
+	}
+	now := fmtTime(time.Now().UTC())
+
+	for start := 0; start < len(specs); start += chunkSize {
+		if err := ctx.Err(); err != nil {
+			return out, err
+		}
+		end := start + chunkSize
+		if end > len(specs) {
+			end = len(specs)
+		}
+
+		tx, err := s.db.BeginTx(ctx, nil)
+		if err != nil {
+			return out, err
+		}
+
+		findMappedStmt, err1 := tx.PrepareContext(ctx,
+			`SELECT m.folder_id FROM folder_drive_mappings m
+			 JOIN folders fo ON fo.id = m.folder_id
+			 WHERE m.account_id = ? AND m.drive_folder_id = ? LIMIT 1`)
+		findByNameRootStmt, err2 := tx.PrepareContext(ctx,
+			`SELECT id FROM folders WHERE parent_id IS NULL AND name = ? COLLATE NOCASE LIMIT 1`)
+		findByNameChildStmt, err3 := tx.PrepareContext(ctx,
+			`SELECT id FROM folders WHERE parent_id = ? AND name = ? COLLATE NOCASE LIMIT 1`)
+		insertFolderStmt, err4 := tx.PrepareContext(ctx,
+			`INSERT INTO folders (id, parent_id, name, color, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)`)
+		upsertMapStmt, err5 := tx.PrepareContext(ctx,
+			`INSERT INTO folder_drive_mappings (folder_id, account_id, drive_folder_id) VALUES (?, ?, ?)
+			 ON CONFLICT(account_id, drive_folder_id) DO UPDATE SET folder_id = excluded.folder_id`)
+		if err1 != nil || err2 != nil || err3 != nil || err4 != nil || err5 != nil {
+			if findMappedStmt != nil {
+				_ = findMappedStmt.Close()
+			}
+			if findByNameRootStmt != nil {
+				_ = findByNameRootStmt.Close()
+			}
+			if findByNameChildStmt != nil {
+				_ = findByNameChildStmt.Close()
+			}
+			if insertFolderStmt != nil {
+				_ = insertFolderStmt.Close()
+			}
+			if upsertMapStmt != nil {
+				_ = upsertMapStmt.Close()
+			}
+			_ = tx.Rollback()
+			return out, errors.Join(err1, err2, err3, err4, err5)
+		}
+
+		var stepErr error
+		for i := start; i < end; i++ {
+			sp := specs[i]
+			var localID string
+			if qErr := findMappedStmt.QueryRowContext(ctx, accountID, sp.DriveFolderID).Scan(&localID); qErr == nil && localID != "" {
+				out[sp.DriveFolderID] = localID
+				continue
+			}
+
+			if sp.LocalParentID == "" {
+				_ = findByNameRootStmt.QueryRowContext(ctx, sp.Name).Scan(&localID)
+			} else {
+				_ = findByNameChildStmt.QueryRowContext(ctx, sp.LocalParentID, sp.Name).Scan(&localID)
+			}
+
+			if localID == "" {
+				localID = newID()
+				color := sp.Color
+				if color == "" {
+					color = "#E6AF2E"
+				}
+				var p sql.NullString
+				if sp.LocalParentID != "" {
+					p = sql.NullString{String: sp.LocalParentID, Valid: true}
+				}
+				if _, iErr := insertFolderStmt.ExecContext(ctx, localID, p, sp.Name, color, now, now); iErr != nil {
+					stepErr = iErr
+					break
+				}
+			}
+
+			if _, mErr := upsertMapStmt.ExecContext(ctx, localID, accountID, sp.DriveFolderID); mErr != nil {
+				stepErr = mErr
+				break
+			}
+			out[sp.DriveFolderID] = localID
+		}
+
+		_ = findMappedStmt.Close()
+		_ = findByNameRootStmt.Close()
+		_ = findByNameChildStmt.Close()
+		_ = insertFolderStmt.Close()
+		_ = upsertMapStmt.Close()
+
+		if stepErr != nil {
+			_ = tx.Rollback()
+			return out, stepErr
+		}
+		if cErr := tx.Commit(); cErr != nil {
+			return out, cErr
+		}
+		runtime.Gosched()
+	}
+
+	return out, nil
+}
+
 func (s *Store) ReconcileAccountFolderMappings(ctx context.Context, accountID string, activeDriveFolderIDs map[string]bool) error {
-	rows, err := s.db.QueryContext(ctx, `SELECT drive_folder_id FROM folder_drive_mappings WHERE account_id = ?`, accountID)
+	rows, err := s.readHandle().QueryContext(ctx, `SELECT drive_folder_id FROM folder_drive_mappings WHERE account_id = ?`, accountID)
 	if err != nil {
 		return err
 	}
@@ -1055,8 +1185,30 @@ func (s *Store) ReconcileAccountFolderMappings(ctx context.Context, accountID st
 		}
 	}
 	rows.Close()
-	for _, dfid := range stale {
-		_, _ = s.db.ExecContext(ctx, `DELETE FROM folder_drive_mappings WHERE account_id = ? AND drive_folder_id = ?`, accountID, dfid)
+
+	const batchSize = 400
+	for start := 0; start < len(stale); start += batchSize {
+		end := start + batchSize
+		if end > len(stale) {
+			end = len(stale)
+		}
+		tx, txErr := s.db.BeginTx(ctx, nil)
+		if txErr != nil {
+			return txErr
+		}
+		stmt, prepErr := tx.PrepareContext(ctx, `DELETE FROM folder_drive_mappings WHERE account_id = ? AND drive_folder_id = ?`)
+		if prepErr != nil {
+			_ = tx.Rollback()
+			return prepErr
+		}
+		for _, dfid := range stale[start:end] {
+			_, _ = stmt.ExecContext(ctx, accountID, dfid)
+		}
+		_ = stmt.Close()
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+		runtime.Gosched()
 	}
 	return nil
 }
@@ -1163,7 +1315,7 @@ func (s *Store) UpsertFile(ctx context.Context, in FileInput) (*FileView, error)
 }
 
 func (s *Store) GetFile(ctx context.Context, id string) (*FileView, error) {
-	row := s.db.QueryRowContext(ctx, selectFileViewSQL+` WHERE f.id = ?`, id)
+	row := s.readHandle().QueryRowContext(ctx, selectFileViewSQL+` WHERE f.id = ?`, id)
 	fv, err := scanFileView(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
@@ -1228,7 +1380,7 @@ func (s *Store) ListFiles(ctx context.Context, filter FileFilter) ([]FileView, e
 			sqlQuery += fmt.Sprintf(" OFFSET %d", filter.Offset)
 		}
 	}
-	rows, err := s.db.QueryContext(ctx, sqlQuery, args...)
+	rows, err := s.readHandle().QueryContext(ctx, sqlQuery, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -1313,7 +1465,7 @@ func (s *Store) DeleteFileRecord(ctx context.Context, id string) error {
 
 // ReconcileAccountSyncedFiles marks previously-active files on accountID as trashed if they disappeared remotely.
 func (s *Store) ReconcileAccountSyncedFiles(ctx context.Context, accountID string, activeDriveIDs map[string]bool) (int, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id, drive_file_id FROM files WHERE account_id = ? AND trashed = 0`, accountID)
+	rows, err := s.readHandle().QueryContext(ctx, `SELECT id, drive_file_id FROM files WHERE account_id = ? AND trashed = 0`, accountID)
 	if err != nil {
 		return 0, err
 	}
@@ -1331,7 +1483,7 @@ func (s *Store) ReconcileAccountSyncedFiles(ctx context.Context, accountID strin
 	rows.Close()
 
 	now := fmtTime(time.Now().UTC())
-	const batchSize = 2000
+	const batchSize = 500
 	for start := 0; start < len(missing); start += batchSize {
 		end := start + batchSize
 		if end > len(missing) {
@@ -1353,13 +1505,14 @@ func (s *Store) ReconcileAccountSyncedFiles(ctx context.Context, accountID strin
 		if err := tx.Commit(); err != nil {
 			return 0, err
 		}
+		runtime.Gosched()
 	}
 	return len(missing), nil
 }
 
 // ListRawFolders loads all folders without expensive per-folder file subqueries (used by the in-memory tree/fzf index).
 func (s *Store) ListRawFolders(ctx context.Context) ([]Folder, error) {
-	rows, err := s.db.QueryContext(ctx,
+	rows, err := s.readHandle().QueryContext(ctx,
 		`SELECT id, parent_id, name, color, created_at, updated_at FROM folders ORDER BY name COLLATE NOCASE ASC`,
 	)
 	if err != nil {
@@ -1390,7 +1543,7 @@ func (s *Store) ListRawFolders(ctx context.Context) ([]Folder, error) {
 
 // ListAllFolderMappings loads all Drive folder mappings in a single sequential scan.
 func (s *Store) ListAllFolderMappings(ctx context.Context) ([]FolderMapping, error) {
-	rows, err := s.db.QueryContext(ctx,
+	rows, err := s.readHandle().QueryContext(ctx,
 		`SELECT folder_id, account_id, drive_folder_id FROM folder_drive_mappings`,
 	)
 	if err != nil {
@@ -1427,7 +1580,7 @@ func fastParseUnix(s string) int64 {
 
 // StreamIndexFiles sequentially scans compact file metadata for the in-memory fzf & tree index.
 func (s *Store) StreamIndexFiles(ctx context.Context, fn func(IndexFileRow) error) error {
-	rows, err := s.db.QueryContext(ctx,
+	rows, err := s.readHandle().QueryContext(ctx,
 		`SELECT rowid, account_id, COALESCE(folder_id, ''), name, mime_type, size_bytes, trashed, created_at FROM files`,
 	)
 	if err != nil {
@@ -1456,7 +1609,7 @@ func (s *Store) GetIndexFileByID(ctx context.Context, id string) (IndexFileRow, 
 	var r IndexFileRow
 	var trashedInt int
 	var createdStr string
-	err := s.db.QueryRowContext(ctx,
+	err := s.readHandle().QueryRowContext(ctx,
 		`SELECT rowid, id, account_id, COALESCE(folder_id, ''), name, mime_type, size_bytes, trashed, created_at FROM files WHERE id = ?`,
 		id,
 	).Scan(&r.RowID, &r.ID, &r.AccountID, &r.FolderID, &r.Name, &r.MimeType, &r.SizeBytes, &trashedInt, &createdStr)
@@ -1496,7 +1649,7 @@ JOIN drive_accounts a ON a.id = f.account_id
 LEFT JOIN folders fo ON fo.id = f.folder_id
 WHERE f.rowid IN (` + strings.Join(placeholders, ",") + `)`
 
-	rows, err := s.db.QueryContext(ctx, q, args...)
+	rows, err := s.readHandle().QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -1551,8 +1704,8 @@ func (s *Store) BatchUpsertFiles(ctx context.Context, inputs []FileInput, chunkS
 	if len(inputs) == 0 {
 		return nil
 	}
-	if chunkSize <= 0 {
-		chunkSize = 5000
+	if chunkSize <= 0 || chunkSize > 1000 {
+		chunkSize = 500
 	}
 	prefixTok, err := crypto.RandomToken(8)
 	if err != nil {
@@ -1629,6 +1782,7 @@ ON CONFLICT(account_id, drive_file_id) DO UPDATE SET
 		if onProgress != nil {
 			onProgress(end, total)
 		}
+		runtime.Gosched()
 	}
 	return nil
 }
@@ -1647,7 +1801,7 @@ func (s *Store) ListActivityLogs(ctx context.Context, limit int) ([]ActivityLog,
 	if limit <= 0 || limit > 200 {
 		limit = 60
 	}
-	rows, err := s.db.QueryContext(ctx,
+	rows, err := s.readHandle().QueryContext(ctx,
 		`SELECT id, action, detail, account_email, created_at FROM activity_logs ORDER BY id DESC LIMIT ?`,
 		limit,
 	)
@@ -1684,7 +1838,7 @@ func (s *Store) GetSystemSettings(ctx context.Context) (SystemSettings, error) {
 	var syncEn, intervalMin, updateEn int
 	var lastSync, lastCheck, latestVer, cloudRev, updatedStr sql.NullString
 
-	err := s.db.QueryRowContext(ctx,
+	err := s.readHandle().QueryRowContext(ctx,
 		`SELECT auto_sync_enabled, auto_sync_interval_min, auto_update_enabled,
 		        last_auto_sync_at, last_update_check_at, latest_seen_version,
 		        COALESCE(cloud_sync_rev, ''), updated_at

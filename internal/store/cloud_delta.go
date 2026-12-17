@@ -159,6 +159,7 @@ func (s *Store) ExportPortableSnapshot(ctx context.Context, destSQLitePath strin
 	}
 
 	// Consolidate WAL into a single self-contained SQLite file before compression
+	snapStore.CloseReaders()
 	_, _ = snapStore.db.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode=DELETE;`)
 	if err := snapStore.Close(); err != nil {
 		return err
@@ -185,6 +186,7 @@ func (s *Store) HydrateFromPortableSnapshot(
 		_ = snapStore.Close()
 		return err
 	}
+	snapStore.CloseReaders()
 	_, _ = snapStore.db.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode=DELETE;`)
 	if err := snapStore.Close(); err != nil {
 		return err

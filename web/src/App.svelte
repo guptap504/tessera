@@ -423,6 +423,9 @@
         authBusy = false
       } else {
         window.location.href = res.authUrl
+        setTimeout(() => {
+          authBusy = false
+        }, 1500)
       }
     } catch (err: any) {
       authErr = err.message || 'Could not start Google Sign-In'

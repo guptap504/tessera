@@ -380,6 +380,10 @@
         busy = false
       } else {
         window.location.href = res.authUrl
+        // On Android, MainActivity opens accounts.google.com in Chrome Custom Tabs while keeping this WebView alive
+        setTimeout(() => {
+          busy = false
+        }, 1500)
       }
     } catch (err: any) {
       errMsg = err.message

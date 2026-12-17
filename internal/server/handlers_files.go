@@ -777,7 +777,8 @@ func (s *Server) handleListActivity(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleSystemBackup(w http.ResponseWriter, r *http.Request) {
 	ws := s.workspaceFromCtx(r.Context())
-	tmpFile := filepath.Join(os.TempDir(), fmt.Sprintf("tessera-backup-%s-%d.sqlite", ws.userID, time.Now().UnixNano()))
+	backupDir := filepath.Dir(ws.store.Path())
+	tmpFile := filepath.Join(backupDir, fmt.Sprintf(".tessera-backup-%s-%d.sqlite", ws.userID, time.Now().UnixNano()))
 	defer os.Remove(tmpFile)
 
 	// VACUUM INTO snapshots strictly this user's isolated SQLite database

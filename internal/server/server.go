@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"path"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -105,6 +106,9 @@ func New(seedStore *store.Store, vault *crypto.Vault, driveClient *gdrive.Client
 	}
 	if driveClient == nil {
 		driveClient = gdrive.NewClient()
+	}
+	if strings.TrimSpace(cfg.DataDir) != "" {
+		_ = store.SetTempDirectory(filepath.Join(cfg.DataDir, ".sqlite_tmp"))
 	}
 
 	bgCtx, bgCancel := context.WithCancel(context.Background())

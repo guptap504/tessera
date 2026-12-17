@@ -7,13 +7,87 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	_ "modernc.org/sqlite"
 )
 
-// Store wraps an embedded SQLite database configured with WAL journaling and strict foreign keys.
+var (
+	tempDirMu         sync.Mutex
+	configuredTempDir string
+	appliedTempDir    string
+)
+
+// SetTempDirectory configures a long-lived writable directory for SQLite temporary files and subjournals.
+// Required on Android where SELinux denies access to /tmp, /var/tmp, and /data/local/tmp, and modernc.org/libc
+// snapshots environment variables before runtime os.Setenv calls execute.
+func SetTempDirectory(dir string) error {
+	dir = strings.TrimSpace(dir)
+	if dir == "" {
+		return nil
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	tempDirMu.Lock()
+	configuredTempDir = dir
+	tempDirMu.Unlock()
+	return nil
+}
+
+func isWritableDir(dir string) bool {
+	if dir == "" {
+		return false
+	}
+	info, err := os.Stat(dir)
+	if err != nil || !info.IsDir() {
+		return false
+	}
+	f, err := os.CreateTemp(dir, ".probe-*")
+	if err != nil {
+		return false
+	}
+	name := f.Name()
+	_ = f.Close()
+	_ = os.Remove(name)
+	return true
+}
+
+func applySQLiteTempDirectory(db *sql.DB, dbPath string) error {
+	tempDirMu.Lock()
+	defer tempDirMu.Unlock()
+
+	target := configuredTempDir
+	if !isWritableDir(target) {
+		candidate := filepath.Join(os.TempDir(), fmt.Sprintf("tessera-sqlite-tmp-%d", os.Getuid()))
+		if os.MkdirAll(candidate, 0o700) == nil && isWritableDir(candidate) {
+			target = candidate
+		} else {
+			fallback := filepath.Join(filepath.Dir(dbPath), ".sqlite_tmp")
+			if err := os.MkdirAll(fallback, 0o700); err != nil {
+				return fmt.Errorf("create sqlite temp dir: %w", err)
+			}
+			target = fallback
+		}
+	}
+
+	if appliedTempDir == target && isWritableDir(appliedTempDir) {
+		return nil
+	}
+
+	escaped := strings.ReplaceAll(target, "'", "''")
+	if _, err := db.Exec(fmt.Sprintf("PRAGMA temp_store_directory = '%s'", escaped)); err != nil {
+		return fmt.Errorf("set sqlite temp_store_directory: %w", err)
+	}
+	appliedTempDir = target
+	return nil
+}
+
+// Store wraps an embedded SQLite database configured with WAL journaling, a serialized single-writer
+// handle, and a concurrent reader pool so background Drive syncs never block OAuth callbacks or UI reads.
 type Store struct {
 	db     *sql.DB
+	roDB   *sql.DB
 	dbPath string
 }
 
@@ -23,17 +97,24 @@ func Open(dbPath string) (*Store, error) {
 		return nil, fmt.Errorf("create data dir: %w", err)
 	}
 
-	dsn := fmt.Sprintf("file:%s?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)&_pragma=synchronous(NORMAL)", filepath.ToSlash(dbPath))
-	db, err := sql.Open("sqlite", dsn)
+	writeDSN := fmt.Sprintf(
+		"file:%s?_pragma=busy_timeout(15000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)&_pragma=synchronous(NORMAL)&_pragma=temp_store(2)",
+		filepath.ToSlash(dbPath),
+	)
+	db, err := sql.Open("sqlite", writeDSN)
 	if err != nil {
-		return nil, fmt.Errorf("open sqlite: %w", err)
+		return nil, fmt.Errorf("open sqlite writer: %w", err)
 	}
-	// Single writer friendliness + low memory overhead
+	// Single serialized writer avoids SQLITE_BUSY write collisions
 	db.SetMaxOpenConns(1)
 
 	if err := db.Ping(); err != nil {
 		_ = db.Close()
-		return nil, fmt.Errorf("ping sqlite: %w", err)
+		return nil, fmt.Errorf("ping sqlite writer: %w", err)
+	}
+	if err := applySQLiteTempDirectory(db, dbPath); err != nil {
+		_ = db.Close()
+		return nil, err
 	}
 	_ = os.Chmod(dbPath, 0o600)
 
@@ -42,11 +123,48 @@ func Open(dbPath string) (*Store, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("migrate sqlite: %w", err)
 	}
+
+	// Dedicated WAL reader pool lets auth checks, OAuth config lookups, tree browsing, and search index
+	// scans execute concurrently without waiting behind chunked background sync writes.
+	readDSN := fmt.Sprintf(
+		"file:%s?_pragma=busy_timeout(15000)&_pragma=foreign_keys(1)&_pragma=temp_store(2)",
+		filepath.ToSlash(dbPath),
+	)
+	roDB, err := sql.Open("sqlite", readDSN)
+	if err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("open sqlite reader pool: %w", err)
+	}
+	roDB.SetMaxOpenConns(4)
+	if err := roDB.Ping(); err != nil {
+		_ = roDB.Close()
+		_ = db.Close()
+		return nil, fmt.Errorf("ping sqlite reader pool: %w", err)
+	}
+	s.roDB = roDB
+
 	return s, nil
 }
 
-// Close closes the underlying SQLite handle.
+func (s *Store) readHandle() *sql.DB {
+	if s.roDB != nil {
+		return s.roDB
+	}
+	return s.db
+}
+
+// CloseReaders closes the concurrent reader pool while keeping the primary writer handle open.
+// Used when consolidating temporary portable snapshot databases from WAL back to single-file journal mode.
+func (s *Store) CloseReaders() {
+	if s.roDB != nil {
+		_ = s.roDB.Close()
+		s.roDB = nil
+	}
+}
+
+// Close closes all underlying SQLite handles.
 func (s *Store) Close() error {
+	s.CloseReaders()
 	return s.db.Close()
 }
 
@@ -59,7 +177,7 @@ func (s *Store) Path() string {
 func (s *Store) BackupTo(ctx context.Context, destPath string) error {
 	_ = os.Remove(destPath)
 	escaped := strings.ReplaceAll(destPath, "'", "''")
-	_, err := s.db.ExecContext(ctx, fmt.Sprintf("VACUUM INTO '%s'", escaped))
+	_, err := s.readHandle().ExecContext(ctx, fmt.Sprintf("VACUUM INTO '%s'", escaped))
 	if err != nil {
 		return fmt.Errorf("vacuum into backup: %w", err)
 	}

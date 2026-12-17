@@ -553,7 +553,7 @@ func (s *Server) completeGoogleLoginFlow(
 		return nil, nil, "", "", err
 	}
 
-	_ = ws.index.RefreshMetadata(ctx, ws.store)
+	ws.index.RefreshMetadataNonBlocking(ctx, ws.store)
 	if isNewUser {
 		_ = ws.store.LogActivity(ctx, "VAULT_INITIALIZED", fmt.Sprintf("Created isolated SQLite vault via Google Sign-In (%s)", savedAcc.Email), savedAcc.Email)
 	} else {

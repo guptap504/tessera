@@ -141,8 +141,9 @@ func (s *Snapshot) fileNameString(fe fileEntry) string {
 
 // Index manages atomic copy-on-write Snapshots for O(1) tree rollups and multi-core fzf search.
 type Index struct {
-	writeMu sync.Mutex
-	snap    atomic.Pointer[Snapshot]
+	writeMu   sync.Mutex
+	dirtyMeta atomic.Bool
+	snap      atomic.Pointer[Snapshot]
 }
 
 func NewIndex() *Index {
@@ -247,6 +248,9 @@ func (idx *Index) Rebuild(ctx context.Context, st *store.Store) error {
 
 	snap := finalizeSnapshot(accNodes, accMap, folderNodes, folderMap, files, arena)
 	idx.snap.Store(snap)
+	if idx.dirtyMeta.Swap(false) {
+		_ = idx.refreshMetadataLocked(ctx, st)
+	}
 	return nil
 }
 
@@ -254,7 +258,24 @@ func (idx *Index) Rebuild(ctx context.Context, st *store.Store) error {
 func (idx *Index) RefreshMetadata(ctx context.Context, st *store.Store) error {
 	idx.writeMu.Lock()
 	defer idx.writeMu.Unlock()
+	idx.dirtyMeta.Store(false)
+	return idx.refreshMetadataLocked(ctx, st)
+}
 
+// RefreshMetadataNonBlocking updates account/folder metadata immediately if no index rebuild is running,
+// or marks dirtyMeta so an active Rebuild refreshes metadata before releasing writeMu—preventing OAuth
+// callbacks from waiting behind a large concurrent Drive sync index rebuild.
+func (idx *Index) RefreshMetadataNonBlocking(ctx context.Context, st *store.Store) {
+	if idx.writeMu.TryLock() {
+		defer idx.writeMu.Unlock()
+		idx.dirtyMeta.Store(false)
+		_ = idx.refreshMetadataLocked(ctx, st)
+		return
+	}
+	idx.dirtyMeta.Store(true)
+}
+
+func (idx *Index) refreshMetadataLocked(ctx context.Context, st *store.Store) error {
 	old := idx.snap.Load()
 	accounts, rawFolders, mappings, err := loadMetadata(ctx, st)
 	if err != nil {
@@ -305,6 +326,9 @@ func (idx *Index) RefreshMetadata(ctx context.Context, st *store.Store) error {
 
 	snap := finalizeSnapshot(accNodes, accMap, folderNodes, folderMap, newFiles, old.nameArena)
 	idx.snap.Store(snap)
+	if idx.dirtyMeta.Swap(false) {
+		_ = idx.refreshMetadataLocked(ctx, st)
+	}
 	return nil
 }
 
@@ -385,6 +409,9 @@ func (idx *Index) UpsertSingleFile(ctx context.Context, st *store.Store, fileID 
 
 	snap := finalizeSnapshot(accNodes, accMap, folderNodes, folderMap, newFiles, newArena)
 	idx.snap.Store(snap)
+	if idx.dirtyMeta.Swap(false) {
+		_ = idx.refreshMetadataLocked(ctx, st)
+	}
 	return nil
 }
 
@@ -411,6 +438,9 @@ func (idx *Index) DeleteSingleFileByRowID(ctx context.Context, st *store.Store, 
 
 	snap := finalizeSnapshot(accNodes, accMap, folderNodes, folderMap, newFiles, old.nameArena)
 	idx.snap.Store(snap)
+	if idx.dirtyMeta.Swap(false) {
+		_ = idx.refreshMetadataLocked(ctx, st)
+	}
 	return nil
 }
 

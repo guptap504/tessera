@@ -149,7 +149,8 @@ func (ws *userWorkspace) PullCloudVaultSnapshot(ctx context.Context, explicitAcc
 		return false, fmt.Errorf("read gunzipped cloud vault snapshot: %w", err)
 	}
 
-	tmpSnap := filepath.Join(os.TempDir(), fmt.Sprintf("tessera-cloud-in-%s-%d.sqlite", ws.userID, time.Now().UnixNano()))
+	snapDir := filepath.Dir(ws.store.Path())
+	tmpSnap := filepath.Join(snapDir, fmt.Sprintf(".tessera-cloud-in-%s-%d.sqlite", ws.userID, time.Now().UnixNano()))
 	defer os.Remove(tmpSnap)
 	if err := os.WriteFile(tmpSnap, sqliteBytes, 0o600); err != nil {
 		return false, err
@@ -215,7 +216,8 @@ func (ws *userWorkspace) PushCloudVaultSnapshot(ctx context.Context) error {
 		ws.cachedCloudVault = cloudVault
 	}
 
-	tmpOut := filepath.Join(os.TempDir(), fmt.Sprintf("tessera-cloud-out-%s-%d.sqlite", ws.userID, time.Now().UnixNano()))
+	snapDir := filepath.Dir(ws.store.Path())
+	tmpOut := filepath.Join(snapDir, fmt.Sprintf(".tessera-cloud-out-%s-%d.sqlite", ws.userID, time.Now().UnixNano()))
 	defer os.Remove(tmpOut)
 
 	if err := ws.store.ExportPortableSnapshot(ctx, tmpOut, ws.vault, cloudVault); err != nil {
@@ -287,6 +289,11 @@ func (ws *userWorkspace) scheduleCloudVaultPush() {
 		ws.cloudPushMu.Lock()
 		if ws.cloudClosing || ws.wsCtx.Err() != nil {
 			ws.cloudPushMu.Unlock()
+			return
+		}
+		if ws.hasActiveSync() {
+			ws.cloudPushMu.Unlock()
+			ws.scheduleCloudVaultPush()
 			return
 		}
 		ws.wsWg.Add(1)

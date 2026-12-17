@@ -1088,3 +1088,283 @@ func TestAndroidChromeCustomTabsOAuthBounceToWebView(t *testing.T) {
 		t.Fatalf("expected authenticated WebView session after Custom Tabs bounce, got %s", string(bootBytes))
 	}
 }
+
+func TestAddMultipleAccountsConcurrentlyWhileHeavySyncRunning(t *testing.T) {
+	dataDir := t.TempDir()
+	rootVault, err := crypto.LoadOrCreateVault(filepath.Join(dataDir, "master.key"), "")
+	if err != nil {
+		t.Fatalf("init root vault: %v", err)
+	}
+
+	var nextAcc atomic.Int64
+	acc1Scanning := make(chan struct{})
+	var acc1SignalOnce sync.Once
+
+	const gBase = "http://mock-heavy-google.internal"
+	mux := http.NewServeMux()
+
+	mux.HandleFunc("POST /token", func(w http.ResponseWriter, _ *http.Request) {
+		idx := nextAcc.Add(1)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"access_token":  fmt.Sprintf("tok_heavy_%d", idx),
+			"refresh_token": fmt.Sprintf("ref_heavy_%d", idx),
+			"expires_in":    3600,
+			"token_type":    "Bearer",
+		})
+	})
+	mux.HandleFunc("GET /userinfo", func(w http.ResponseWriter, r *http.Request) {
+		tok := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+		idx := strings.TrimPrefix(tok, "tok_heavy_")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id":             "gid_heavy_" + idx,
+			"email":          fmt.Sprintf("multiacc%s@example.com", idx),
+			"verified_email": true,
+			"name":           "Multi Account " + idx,
+		})
+	})
+	mux.HandleFunc("GET /drive/v3/about", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"storageQuota": map[string]string{
+				"limit":             "15000000000",
+				"usage":             "4500000000",
+				"usageInDriveTrash": "0",
+			},
+		})
+	})
+	mux.HandleFunc("GET /drive/v3/files/root", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"id": "mydrive_root"})
+	})
+	mux.HandleFunc("GET /drive/v3/changes/startPageToken", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"startPageToken": "tok_page_1"})
+	})
+	mux.HandleFunc("POST /drive/v3/files", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"id": "tessera_root_folder"})
+	})
+	mux.HandleFunc("GET /drive/v3/files", func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query().Get("q")
+		// EnsureFolder lookup or appDataFolder check
+		if r.URL.Query().Get("spaces") == "appDataFolder" || strings.Contains(q, "name = '") {
+			_ = json.NewEncoder(w).Encode(map[string]any{"files": []any{}})
+			return
+		}
+
+		tok := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+		idx := strings.TrimPrefix(tok, "tok_heavy_")
+
+		// Generate a multi-level folder tree + 1,400 files per account so SQLite writes & index rebuilds overlap heavily
+		items := make([]map[string]any, 0, 1520)
+		for f := 0; f < 60; f++ {
+			items = append(items, map[string]any{
+				"id":       fmt.Sprintf("fo_%s_lvl1_%d", idx, f),
+				"name":     fmt.Sprintf("SharedProject_%02d", f),
+				"mimeType": gdrive.FolderMimeType,
+				"parents":  []string{"mydrive_root"},
+			})
+			items = append(items, map[string]any{
+				"id":       fmt.Sprintf("fo_%s_lvl2_%d", idx, f),
+				"name":     "2026_Docs",
+				"mimeType": gdrive.FolderMimeType,
+				"parents":  []string{fmt.Sprintf("fo_%s_lvl1_%d", idx, f)},
+			})
+		}
+		for fi := 0; fi < 1400; fi++ {
+			parentID := fmt.Sprintf("fo_%s_lvl2_%d", idx, fi%60)
+			items = append(items, map[string]any{
+				"id":          fmt.Sprintf("file_%s_%d", idx, fi),
+				"name":        fmt.Sprintf("acc%s_report_%04d.pdf", idx, fi),
+				"mimeType":    "application/pdf",
+				"size":        "1048576",
+				"parents":     []string{parentID},
+				"createdTime": "2026-12-17T12:00:00Z",
+			})
+		}
+
+		if idx == "1" {
+			acc1SignalOnce.Do(func() { close(acc1Scanning) })
+			// Keep Account 1's scan & SQLite write phases overlapping with Account 2..4 OAuth callbacks
+			time.Sleep(80 * time.Millisecond)
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"files": items})
+	})
+
+	gd := gdrive.NewClient()
+	tr := &inProcessTransport{handler: mux}
+	gd.HTTPClient = &http.Client{Transport: tr}
+	gd.UploadHTTPClient = &http.Client{Transport: tr}
+	gd.TokenURL = gBase + "/token"
+	gd.RevokeURL = gBase + "/revoke"
+	gd.UserInfoURL = gBase + "/userinfo"
+	gd.DriveAPIBaseURL = gBase + "/drive/v3"
+	gd.DriveUploadBaseURL = gBase + "/upload/drive/v3"
+
+	srv := server.New(nil, rootVault, gd, server.Config{
+		DataDir:                  dataDir,
+		AndroidLoopbackBridge:    true,
+		ListenAddr:               "127.0.0.1:8480",
+		BuiltinOAuthClientID:     "builtin-cid",
+		BuiltinOAuthClientSecret: "builtin-csec",
+		DisableBackgroundLoops:   true,
+	})
+	defer srv.Close()
+
+	const androidUA = "Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 TesseraAndroid/0.3.2"
+	const chromeTabUA = "Mozilla/5.0 (Linux; Android 15; Pixel 9) Chrome/134.0.0.0 Mobile Safari/537.36"
+
+	jar, _ := cookiejar.New(nil)
+	wvClient := &http.Client{
+		Jar:       jar,
+		Transport: &inProcessTransport{handler: srv, remoteAddr: "127.0.0.1:45001"},
+		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	cctClient := &http.Client{
+		Transport: &inProcessTransport{handler: srv, remoteAddr: "127.0.0.1:45002"},
+		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+
+	// 1. Primary Google Sign-In on Android (Account 1 starts heavy Drive sync immediately!)
+	loginStartReq, _ := http.NewRequest(http.MethodPost, "http://localhost:8480/api/auth/google/start", strings.NewReader(`{}`))
+	loginStartReq.Header.Set("Content-Type", "application/json")
+	loginStartReq.Header.Set("User-Agent", androidUA)
+	loginStartRes, err := wvClient.Do(loginStartReq)
+	if err != nil || loginStartRes.StatusCode != http.StatusOK {
+		t.Fatalf("login start failed: %v", err)
+	}
+	var startOut struct {
+		AuthURL string `json:"authUrl"`
+	}
+	_ = json.NewDecoder(loginStartRes.Body).Decode(&startOut)
+	loginStartRes.Body.Close()
+
+	u1, _ := url.Parse(startOut.AuthURL)
+	cb1 := "http://localhost:8480/api/oauth/google/callback?code=c1&state=" + url.QueryEscape(u1.Query().Get("state"))
+	cb1Req, _ := http.NewRequest(http.MethodGet, cb1, nil)
+	cb1Req.Header.Set("User-Agent", androidUA)
+	cb1Res, err := wvClient.Do(cb1Req)
+	if err != nil || cb1Res.StatusCode != http.StatusFound || !strings.Contains(cb1Res.Header.Get("Location"), "oauth=connected") {
+		t.Fatalf("account 1 login callback failed: err=%v status=%v loc=%q", err, cb1Res.StatusCode, cb1Res.Header.Get("Location"))
+	}
+	cb1Res.Body.Close()
+
+	// Fetch CSRF token while Account 1 is actively syncing
+	<-acc1Scanning
+	bootReq, _ := http.NewRequest(http.MethodGet, "http://localhost:8480/api/bootstrap", nil)
+	bootReq.Header.Set("User-Agent", androidUA)
+	bootRes, err := wvClient.Do(bootReq)
+	if err != nil {
+		t.Fatalf("bootstrap during sync: %v", err)
+	}
+	var bootData struct {
+		CSRFToken string `json:"csrfToken"`
+	}
+	_ = json.NewDecoder(bootRes.Body).Decode(&bootData)
+	bootRes.Body.Close()
+
+	// 2. While Account 1 is actively syncing & writing to SQLite, connect Accounts 2, 3, and 4 back-to-back!
+	for extra := 2; extra <= 4; extra++ {
+		t0 := time.Now()
+		addStartReq, _ := http.NewRequest(http.MethodPost, "http://localhost:8480/api/oauth/google/start", strings.NewReader(`{}`))
+		addStartReq.Header.Set("Content-Type", "application/json")
+		addStartReq.Header.Set("X-Tessera-CSRF", bootData.CSRFToken)
+		addStartReq.Header.Set("User-Agent", androidUA)
+		addStartRes, sErr := wvClient.Do(addStartReq)
+		if sErr != nil || addStartRes.StatusCode != http.StatusOK {
+			t.Fatalf("account %d start failed while sync running: err=%v status=%v", extra, sErr, addStartRes.StatusCode)
+		}
+		var addOut struct {
+			AuthURL string `json:"authUrl"`
+		}
+		_ = json.NewDecoder(addStartRes.Body).Decode(&addOut)
+		addStartRes.Body.Close()
+
+		au, _ := url.Parse(addOut.AuthURL)
+		cbURL := fmt.Sprintf("http://localhost:8480/api/oauth/google/callback?code=c%d&state=%s", extra, url.QueryEscape(au.Query().Get("state")))
+
+		// Step A: Chrome Custom Tabs hits callback first and gets instant bounce HTML
+		cctReq, _ := http.NewRequest(http.MethodGet, cbURL, nil)
+		cctReq.Header.Set("User-Agent", chromeTabUA)
+		cctRes, cErr := cctClient.Do(cctReq)
+		if cErr != nil || cctRes.StatusCode != http.StatusOK {
+			t.Fatalf("account %d custom tab bounce failed: err=%v", extra, cErr)
+		}
+		cctRes.Body.Close()
+
+		// Step B: Android WebView delivers callback while background Drive syncs are writing thousands of rows!
+		wvReq, _ := http.NewRequest(http.MethodGet, cbURL, nil)
+		wvReq.Header.Set("User-Agent", androidUA)
+		wvRes, wErr := wvClient.Do(wvReq)
+		if wErr != nil {
+			t.Fatalf("account %d webview callback network error: %v", extra, wErr)
+		}
+		loc := wvRes.Header.Get("Location")
+		wvRes.Body.Close()
+		if wvRes.StatusCode != http.StatusFound || !strings.Contains(loc, "oauth=connected") {
+			t.Fatalf("account %d callback failed while sync running (regression 6410/freeze): status=%d Location=%q", extra, wvRes.StatusCode, loc)
+		}
+		if elapsed := time.Since(t0); elapsed > 2*time.Second {
+			t.Fatalf("account %d OAuth start+callback froze behind sync for %s (expected instant non-blocking completion)", extra, elapsed)
+		}
+	}
+
+	// 3. Wait for all 4 concurrent account syncs to finish and verify 4 * 1,400 = 5,600 files & 120 unified folders!
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		accReq, _ := http.NewRequest(http.MethodGet, "http://localhost:8480/api/accounts", nil)
+		accReq.Header.Set("User-Agent", androidUA)
+		accRes, aErr := wvClient.Do(accReq)
+		if aErr != nil {
+			t.Fatalf("poll /api/accounts: %v", aErr)
+		}
+		var payload struct {
+			Accounts []struct {
+				Email     string `json:"email"`
+				LastError string `json:"lastError"`
+			} `json:"accounts"`
+			Pool struct {
+				AccountCount int  `json:"accountCount"`
+				ManagedFiles int  `json:"managedFiles"`
+				AnySyncing   bool `json:"anySyncing"`
+			} `json:"pool"`
+		}
+		_ = json.NewDecoder(accRes.Body).Decode(&payload)
+		accRes.Body.Close()
+
+		if payload.Pool.AccountCount == 4 && !payload.Pool.AnySyncing {
+			for _, a := range payload.Accounts {
+				if a.LastError != "" {
+					t.Fatalf("account %s finished sync with error: %s", a.Email, a.LastError)
+				}
+			}
+			if payload.Pool.ManagedFiles != 5600 {
+				t.Fatalf("expected 5,600 synced files across 4 concurrent accounts, got %d", payload.Pool.ManagedFiles)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for 4 concurrent account syncs to complete, last pool=%+v", payload.Pool)
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	// Verify root tree lists the 60 deduplicated SharedProject_XX folders across all 4 accounts
+	treeReq, _ := http.NewRequest(http.MethodGet, "http://localhost:8480/api/tree", nil)
+	treeReq.Header.Set("User-Agent", androidUA)
+	treeRes, err := wvClient.Do(treeReq)
+	if err != nil {
+		t.Fatalf("fetch /api/tree: %v", err)
+	}
+	var treeOut struct {
+		Folders          []store.Folder `json:"folders"`
+		TotalActiveFiles int            `json:"totalActiveFiles"`
+		TotalFolderCount int            `json:"totalFolderCount"`
+	}
+	_ = json.NewDecoder(treeRes.Body).Decode(&treeOut)
+	treeRes.Body.Close()
+	if len(treeOut.Folders) != 60 || treeOut.TotalFolderCount != 120 || treeOut.TotalActiveFiles != 5600 {
+		t.Fatalf("unexpected unified tree after 4 concurrent syncs: rootFolders=%d totalFolders=%d totalFiles=%d",
+			len(treeOut.Folders), treeOut.TotalFolderCount, treeOut.TotalActiveFiles)
+	}
+}

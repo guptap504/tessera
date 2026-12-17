@@ -71,6 +71,7 @@ import (
 	"tessera/internal/crypto"
 	"tessera/internal/gdrive"
 	"tessera/internal/server"
+	"tessera/internal/store"
 )
 
 var (
@@ -121,6 +122,7 @@ func startEmbeddedAndroidServer(dataDir string) (int, error) {
 	}
 	_ = os.Setenv("TMPDIR", tmpDir)
 	_ = os.Setenv("SQLITE_TMPDIR", tmpDir)
+	_ = store.SetTempDirectory(tmpDir)
 
 	// 2. Include Android 14+ Mainline Conscrypt root CA store alongside legacy system CA directories
 	// so Go's crypto/x509 verifies Google OAuth/Drive and GitHub Releases TLS certificates on Android 8–16+.
